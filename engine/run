@@ -29,6 +29,7 @@ def main():
 
     backend = os.environ.get("ENGINE_BACKEND", "mlx_lm")
     use_dspark = os.environ.get("ENGINE_DSPARK", "1") != "0"
+    use_flat = os.environ.get("ENGINE_FLAT", "1") != "0"
 
     if backend == "mlx_lm":
         from mlx_lm.utils import load_model
@@ -43,6 +44,16 @@ def main():
     facade = None
     draft = None
     target_layer_ids = None
+
+    _flat_ok = False
+    if use_flat and not _BACKEND_LM:
+        try:
+            from compiled_decode import warm_compile
+            warm_compile(model)
+            _flat_ok = True
+            print("flat compiled decode path ready", file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
 
     print(json.dumps({"ready": True}), flush=True)
 
@@ -120,6 +131,18 @@ def main():
         mx.eval(logits)
         next_token = mx.argmax(logits[0, -1]).item()
         emitted = 0
+        flat = None
+        if _flat_ok:
+            try:
+                from compiled_decode import FlatRuntime
+                fr = FlatRuntime(model, cache, capacity=4096, window=1024)
+                if fr.can_handle(max_new_tokens):
+                    flat = fr
+                else:
+                    print("flat path: prompt+max_new exceeds capacity; plain fallback", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
+                flat = None
         while emitted < max_new_tokens:
             if next_token == eos:
                 break
@@ -127,14 +150,18 @@ def main():
             emitted += 1
             if emitted >= max_new_tokens:
                 break
-            cur = mx.array([next_token], dtype=mx.int32)[None]
-            if _BACKEND_LM:
-                out = model(cur, cache=cache)
-                logits = out.logits
+            if flat is not None:
+                logits = flat.step(mx.array([next_token], dtype=mx.int32))
+                next_token = mx.argmax(logits[0, -1], axis=-1).item()
             else:
-                logits = model(cur, cache=cache)
-            mx.eval(logits)
-            next_token = mx.argmax(logits[0, -1]).item()
+                cur = mx.array([next_token], dtype=mx.int32)[None]
+                if _BACKEND_LM:
+                    out = model(cur, cache=cache)
+                    logits = out.logits
+                else:
+                    logits = model(cur, cache=cache)
+                mx.eval(logits)
+                next_token = mx.argmax(logits[0, -1]).item()
         print(json.dumps({"done": True}), flush=True)
 
     def run_choice_logprobs(prompt, candidates):

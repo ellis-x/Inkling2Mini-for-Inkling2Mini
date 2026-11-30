@@ -181,6 +181,10 @@ def _positions(offset, length: int) -> mx.array:
 
 def _key_positions(cache: Any, num_keys: int, num_queries: int, end) -> mx.array:
     k = mx.arange(num_keys)
+    if getattr(cache, "_flat_layout", False):
+        # Flat preallocated buffer: keys live at slots [0, offset), so the
+        # buffer slot index IS the original position.
+        return k
     if num_queries == 1 and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
         # A decode step writes in place, so the keys can be rotated.
         k = (k - cache._idx) % num_keys

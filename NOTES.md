@@ -21,8 +21,9 @@
   Block-size sweep (63-token window): 4→38.9ms/tok, 5→40.5, 6→28.0/28.2, 7→29.6, 8→30.4 — keep 6.
 - What we know NOT to do: mx.compile of the plain step (needs the cache to be passed as arrays —
   CacheList is not accepted by mx.compile); restructuring the 48-layer loop into a compiled step
-  is the one big lever left (decode is GPU/launch bound: 1-token decode ~31ms of which only ~6ms
-  is Python; an 8-token batched forward is ~49ms). Highest priority for the next session if pursued.
+  was done (see the flat compiled decode section) — that was the big lever; it works. Remaining:
+  the prefill (~1s) and the first ~2 tokens are still the vanilla path; an 8-token batched forward
+  is ~49ms.
 - engine/dspark.py: `DSparkTarget` facade over the vendored mlx_lm target:
   - `.config` shim: model_type "inkling2_loop_text", hidden_size 2304, vocab_size 201024, num_hidden_layers 24,
     loop_config LoopConfig(6,18,3,64,False), final_logit_softcapping + unpadded_vocab_size from args.
@@ -43,21 +44,48 @@
   `_conv_state(window, lengths, 3)` — verified equivalent for B=1 (same contiguous slice).
 - Engine `make_cache()` returns mlx_vlm CacheLists [KVCache/RotatingKVCache (sliding layers), _ArraysCache(4)]
   for all 48 layer visits (6-5-3-12-... loop structure); identical to the plain path (same list order).
-- Shipping decision (2026-11-27): DSpark block 6 stays the default engine path (ENGINE_DSPARK=1,
-  ENGINE_DSPARK_BLOCK=6). Verified: identical 128-token outputs to the plain path (identical: True),
-  TTFT 1009.1ms / TPS 30.66 vs plain 1047.6 / 29.99, prefix 57/128 (plain) — a ~2% win within noise,
-  with identical quality (ROUGE-L 0.5469, prefix 57/128; plain path unchanged and fallback via
-  ENGINE_DSPARK=0). Plain path = safety net; it never touches the drafter.
+- Shipping decision (2026-11-27, REVISED): the default mlx_lm backend now ships the FLAT COMPILED DECODE path
+  (ENGINE_FLAT=1, 23.15 ms/tok, 43.37 TPS, identical tokens); DSpark stays available on the mlx_vlm backend
+  (ENGINE_BACKEND=mlx_vlm + ENGINE_DSPARK=1). Plain path remains the automatic fallback (ENGINE_FLAT=0 / ENGINE_DSPARK=0).
 - Accept lens on the dev prompt (block 6, 61 rounds): avg ~1.1 accepted drafts/round, ~2.1 tokens/round,
   sum ≈ 66 + first bonus = 127 tokens. The per-round overhead is the blocker: drafts are weaker than
   the trained block-8 depth, so deeper blocks don't pay (sweep: 6 > 8 > 7 > 4 > 5).
 - One-time cost in the first round (hidden warmup absorbs it): markov_head.fold, fp64, 201024 rows in
   4096-row tiles (~100-200ms).
 
+## Flat compiled decode step (2026-11-27) — THE default mlx_lm decode path
+- engine/compiled_decode.py builds a single compiled graph per decode step: KV/conv
+  state in preallocated fixed buffers, offset/_idx as (1,) int32 arrays, Shims replace the
+  vanilla caches (FlatGlobalCache/FlatRotatingCache/FlatConvCache), constructed inside the
+  compiled function from flat array arguments (mx.compile rejects CacheList/shim objects).
+  extract_flat_state() loads the prefill vanilla cache into the flat layout at step start.
+  warm_compile() runs one dummy step at engine startup (~0.1s) to absorb the trace cost.
+- CRITICAL FIX (2026-11-27): the flat buffer layout stores data at slots [0, offset), but
+  `_key_positions`' generic path assumes data at the END of the buffer (`(end-num_keys)+k`),
+  which misaligned the sliding-attention mask. Fix: `_flat_layout` marker on the global shim
+  + early return in `_key_positions` (engine/vendor/mlx_lm/models/inkling2/layers.py).
+  Sliding shims return `k = (k - _idx) % num_keys`, matching vanilla post-trim semantics
+  (buffer slot index IS the ring position; steady-state idx=window reached via
+  idx=win marker in extract_flat_state).
+- Verified (dev/verify_flat.py, dev/test_compiled.py, dev/bench_flat.py): 3-step / 64-token /
+  128-token greedy tokens BIT-IDENTICAL to the vanilla path; max abs logit diff 0.0.
+  Speed (128 tokens, bench_flat.py): vanilla 29.79 ms/tok (33.6 TPS) -> flat 23.15 ms/tok
+  (43.2 TPS), 1.287x. Engine-level probe (default env): TTFT 997.5 / 1002.7 ms, TPS 43.37 /
+  42.76, runs_identical=true, prefix 57/128.
+- Quality gates (default env, flat path): ROUGE-L 0.5469 (identical to plain; only dev prompt),
+  MMLU dev 0.73 (unchanged; choice_logprobs path does not touch the decode loop).
+- engine/run integration (ENGINE_FLAT=1 default on mlx_lm backend, "0" disables):
+  startup warm_compile in _flat_ok guard (falls back silently to plain on error);
+  decode loop uses flat.step() with a capacity guard (offset + max_new_tokens <= 4096);
+  plain fallback keeps ENGINE_DSPARK semantics (DSpark ONLY on the mlx_vlm backend).
+- DSpark remains available via ENGINE_BACKEND=mlx_vlm + ENGINE_DSPARK=1 (default
+  mlx_lm backend now ships the flat path; the drafter never loads on mlx_lm).
+- Eval-time default: ENGINE_BACKEND=mlx_lm + ENGINE_FLAT=1 -> flat compiled decode.
+
 ## How to run
 - `dev/gpu_lock.py -- <command>` for any GPU-heavy run.
 - dev/compare.py — 1 prompt, common prefix vs the reference.
-- dev/speed_probe.py — TTFT/TPS + prefix (default env; ENGINE_DSPARK=0 to probe plain).
+- dev/speed_probe.py — TTFT/TPS + prefix (default env; ENGINE_FLAT=0 to probe plain, ENGINE_DSPARK=0 to probe plain).
 - dev/fidelity.py — ROUGE-L vs reference.
 - dev/mmlu_dev.py — 100-question MMLU check (plain path, choice_logprobs).
 - dev/vendor_diff.py — vendored-source delta report.
