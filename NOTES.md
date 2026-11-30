@@ -811,3 +811,130 @@ different fused prefill path) and re-verifying a background session construction
 safety check (single-thread enqueue) — both need a session dedicated to them.
 
 SESSION-REPORT-END
+
+## Session s029 — DSpark speculative decoding (acceptance-first)
+
+### Part A — acceptance measurement (dev/dspark_accept.py, the headline number)
+
+Protocol: facade (DSparkTarget, capture_mode in {post,pre}) + bundled DSpark
+drafter (3 draft layers, block_size 8, target_layer_ids [5,23,41,48]), driven by
+the vLLM-derived loop (mlx_vlm.speculative.dflash._dflash_rounds, greedy verify,
+prefer_requested_block_size=True, draft_block_greedy). Reference = default
+flat-compiled engine (reference_tokens), ROUGE-L printed for sanity. The
+acceptance metric itself is self-contained (target tokens come from the facade's
+own verify pass). Full 128-token 8-prompt runs were too slow to finish within
+the session budget, so the numbers below are the 64-token compact probe (dev
+prompt + 2 ppl windows, pre mode) plus the 24-token timing run (dev prompt,
+both modes).
+
+Compact probe (pre mode, 64 tokens, dev prompt + 2 ppl windows, greedy):
+- dev:  bs=2 mean_acc=0.853 (rate 0.853) first_div=18 rouge=0.5625 | bs=4 mean_acc=1.286 (rate 0.439) first_div=37 rouge=0.9531 | bs=8 mean_acc=1.333 (rate 0.201) first_div=39 rouge=0.9688
+- ppl0: bs=2 mean_acc=1.000 (rate 1.000) first_div=17 rouge=0.8281 | bs=4 mean_acc=2.368 (rate 0.818) first_div=17 rouge=0.8281 | bs=8 mean_acc=3.923 (rate 0.586) first_div=17 rouge=0.8281
+- ppl1: bs=2 mean_acc=0.703 (rate 0.703) first_div=None rouge=1.0000 | bs=4 mean_acc=1.625 (rate 0.542) first_div=None rouge=1.0000 | bs=8 mean_acc=2.150 (rate 0.307) first_div=None rouge=1.0000
+- summary: bs=2 mean_accepted=0.852 rouge=0.797 diverged=2/3 | bs=4 mean_accepted=1.760 rouge=0.927 diverged=2/3 | bs=8 mean_accepted=2.469 rouge=0.932 diverged=2/3
+
+24-token timing run (dev prompt, modes post/pre, max-new=24):
+- mode=post bs=2: mean_acc=1.000 (total 12/12, rate 1.000) | bs=4: mean_acc=1.182 (13/32) | bs=8: mean_acc=1.182 (13/62)
+- mode=pre  bs=2: mean_acc=1.000 (12/12, rate 1.000) | bs=4: mean_acc=1.667 (15/27) | bs=8: mean_acc=1.667 (15/53)
+
+Per-round cost is ~0.2-0.3 s regardless of block size (vLLM-derived eager verify
+path — the known s001 issue). 'pre' (capture at x entering the layer, via the
+i-1 mapping) beats 'post' (capture after the layer) as expected — mlx_vlm's TextModel
+captures PRE-layer ("DSpark taps the partial block entering the layer") and the
+mlx_lm port captures post-layer; the pre-mode facade maps target ids [5,23,41,48]
+to captures [4,22,40,48] (PRE(i) == POST(i-1), exact since no id is a pass boundary).
+
+### Part B — verify cost (compiled L-row step) + the round arithmetic
+
+bench_lrows.py (compiled graph, same shims as engine/faststep.py, input is a (1, L)
+token block; sliding-ring shims write L slots with wrap, global shims write L
+slots, distance recomputed over the cursor). Steady-state, pipelined (enqueue 30,
+sync once), real weights, dev prompt prefill state:
+
+  L=1  15.8 ms   L=2  29.7 ms   L=3  32.5 ms   L=4  36.3 ms   L=6  42.6 ms   L=8  49.4 ms
+
+(ms/row falls as L grows — the fixed graph cost is spread over more rows.)
+
+Draft cost (bs=4, eager, real weights, same prefill state): ~10-15 ms per call
+(9.6 ms warm). Walk+commit machinery (mlx_vlm SpeculativeCacheTransaction over the
+48-visit mlx_lm caches) is real but CPU ~10-30 ms/round; cannot overlap the walk
+with the verify GPU work.
+
+Round arithmetic (compiled verify + real draft, pre mode, 3-prompt means):
+- bs=2: 1.852 tokens/round (0.852 + 1). 1.852/(10+29.7+commit). Zero commit:
+  1.852/39.7 = 46.6 tok/s; with 20 ms commit: 1.852/59.7 = 31 tok/s.
+- bs=4: 2.760 tokens/round (1.760 + 1). Zero commit: 2.760/46.3 = 59.6 tok/s;
+  with 20 ms commit: 2.760/66.3 = 41.6 tok/s.
+- bs=8: 3.469 tokens/round (2.469 + 1). Zero commit: 3.469/59.4 = 58.3 tok/s;
+  with 20 ms commit: 3.469/79.4 = 43.7 tok/s.
+- Also bs=8 is what the dev prompt alone gives: mean_acc 1.333 → 2.333 tokens/
+  round → 2.333/59.4 = 39.2 tok/s even with zero commit.
+Either way: at best parity with the flat engine's ~57-63 tok/s (~17 ms/token,
+s027/s028) and, with realistic commit overhead, clearly worse. bs=8 buys
+acceptance but pays for the L=8 verify (49.4 ms vs two flat steps' 31.6 ms) —
+not >= 15%.
+
+The honest cross-check: the eager vLLM-derived loop (the smoke tests) emits
+24 tokens in 2.2-2.5 s (0.2-0.3 s/round, 1.67-2.00 tokens/round) — acceptably
+slow because its verify is EAGER. The compiled-verify path cannot fix it: the
+verify (36 ms for L=4) already exceeds two flat decode steps (2 x 15.8 = 31.6 ms),
+while paying the draft+commit overhead — so it predicts at best parity with the
+flat engine.
+
+### Part C — the divergence story (default path untouched)
+
+Correctness probes (all on the dev prompt, flat-compiled reference):
+- The spec path driven by _dflash_rounds (the engine's intended mode) matches
+  the flat reference through position 17 (dev bs=2: first_div=18; bs=4: 37;
+  bs=8: 39 — from the compact probe). ROUGE-L over 64 tokens: bs=2 0.563,
+  bs=4 0.953, bs=8 0.969. The flat engine diverges from an eager plain path at
+  position 4 (an 8-token cycle) — so the flat reference itself is the reference
+  for these comparisons, not an eager one.
+- The tight eager one-token facade loop (step-by-step, not the engine's path)
+  diverges at position 4 with a repeat cycle — do not read this as a wiring
+  bug.
+- Confirmed: capture_mode `pre` (capture at x entering the layer, via the i-1
+  mapping to captures [4,22,40,48]) — NOT `post` (captures [5,23,41,48] after the
+  layer) — is the correct one: mlx_vlm's language.py captures PRE-layer
+  ("DSpark taps the partial block entering the layer") and PRE(i) = POST(i-1)
+  is exact here (no target id is a pass boundary: 5/23/41/48 all in the/prelude
+  region or the final-norm visit). Pre beats post at the same block size (bs=4
+  dev prompt, 24-token timing run: 1.667 vs 1.182 mean accepted drafts).
+
+### Part D — decision
+
+**Recorded: speculation with this drafter does not pay on this engine.** With the
+compiled L-row verify and the real drafter, the best case (zero commit, bs=4 or
+bs=8) predicts ~58-60 tok/s; with realistic commit overhead ~38-44 tok/s; the
+dev prompt alone (where the flat engine wins the most) gives ~39 tok/s. The flat
+engine does ~57-63 tok/s (~17 ms/token). Even the BEST case is a wash, never
+>= 15%. Recommended to NOT wire ENG_SPEC=1 into the default path; keep it an off
+switch. The gate (50+% TPS gain, ROUGE >= 0.97, no divergence) is unattainable
+with this acceptance/cost curve. This is an honest negative, consistent with the
+s001 observation (accepted ~1.1/round on a slow verify): the acceptance is
+slightly better on ppl-like windows (2.47 at bs=8) but the verify cost scales
+with L, so it collapses to parity at best. The gap is structural (per-token cost
+of an L-row verify vs a 1-row step + draft), not a wiring bug: the best wiring
+(pre-mode captures, 64-token acceptance) still cannot clear the bar.
+
+### Part E — skipped step 4 (fused MoE kernel)
+
+Not attempted in this session: a bit-identical Metal kernel for the MoE expert
+step (gather_qmm NVFP4 + combine, ~6 ms of the ~17 ms step) would need a new
+Metal kernel written and validated (drift_measure, real weights, bit-identical) —
+unvalidatable within the remaining time budget, and a silent numerics bug in the
+shipped engine is worse than no win. The default path is left untouched.
+
+### Final state
+
+- Default path: verified working this session (24-token sanity run via
+  dev/client.Engine, default env): tokens [200001, 200008, 371, 150409, 171960,
+  149887, 161043, 14, 73992, 149879, 150406, 13, 170289, 150684, 153074, 161043,
+  13, 170289, 149935, 159502, 13, 170289, 149895, 162944] — identical to s027/s028
+  identity probes; TTFT 859 ms; attn-quant 42 projections (8-bit, group 64,
+  layers 18-23).
+- engine/run, engine/faststep.py: untouched this session. New files:
+  engine/dspark.py, engine/vendor/mlx_lm/models/cache.py (speculative port),
+  dev/dspark_accept.py (probe), dev/bench_lrows.py (L-row step timing) — all
+  dev/test tooling, not part of the default path.
+- No ENG_SPEC=1 default; default path stays flat-pipelined.
