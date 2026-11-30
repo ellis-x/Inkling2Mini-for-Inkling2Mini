@@ -42,9 +42,9 @@ def bench(path, label):
             cur = mx.array([next_token], dtype=mx.int32)[None]
             logits = model(cur, cache=cache)
             mx.eval(logits)
+            next_token = mx.argmax(logits[0, -1]).item()
         else:
-            logits = fr.step(mx.array([next_token], dtype=mx.int32))
-        next_token = mx.argmax(logits[0, -1]).item()
+            next_token = fr.step(mx.array([next_token], dtype=mx.int32)).item()
     warm = len(tokens_out)
     t0 = time.time()
     seq = list(tokens_out)
@@ -56,9 +56,9 @@ def bench(path, label):
             cur = mx.array([next_token], dtype=mx.int32)[None]
             logits = model(cur, cache=cache)
             mx.eval(logits)
+            next_token = mx.argmax(logits[0, -1]).item()
         else:
-            logits = fr.step(mx.array([next_token], dtype=mx.int32))
-        next_token = mx.argmax(logits[0, -1]).item()
+            next_token = fr.step(mx.array([next_token], dtype=mx.int32)).item()
     dt = time.time() - t0
     n = len(seq) - warm
     tps = n / dt

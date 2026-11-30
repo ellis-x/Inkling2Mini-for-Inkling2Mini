@@ -53,8 +53,7 @@ def flat_path():
             break
         tokens.append(next_token)
         cur = mx.array([next_token], dtype=mx.int32)
-        logits = fr.step(cur)
-        next_token = mx.argmax(logits[0, -1, :]).item()
+        next_token = fr.step(cur).item()
     return tokens
 
 print("vanilla generating...", flush=True)

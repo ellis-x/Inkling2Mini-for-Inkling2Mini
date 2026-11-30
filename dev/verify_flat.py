@@ -43,17 +43,14 @@ runtime = FlatRuntime(model, cache2, capacity=4096, window=1024)
 runtime_logits = []
 cur = next_token2
 for step in range(3):
-    logits = runtime.step(mx.array([cur], dtype=mx.int32)[None][0]) if False else runtime.step(mx.array([cur], dtype=mx.int32))
-    x = mx.argmax(logits[0, -1] if logits.ndim > 1 else logits[0])
-    print(f"flat step {step}: argmax {x.item()}")
-    runtime_logits.append((logits[0, -1] if logits.ndim > 1 else logits[0], x.item()))
-    cur = x.item()
+    tok = runtime.step(mx.array([cur], dtype=mx.int32))
+    x = tok.item()
+    print(f"flat step {step}: argmax {x}")
+    runtime_logits.append((x, tok))
+    cur = x
 
-# Compare logits per step
+# Compare tokens per step
 print()
-print("=== logit comparison ===")
+print("=== token comparison ===")
 for i in range(3):
-    vl = vanilla_logits[i][0]
-    fl = runtime_logits[i][0]
-    diff = mx.abs(vl.astype(mx.float32) - fl.astype(mx.float32)).max().item()
-    print(f"step {i}: vanilla argmax {vanilla_logits[i][1]} vs flat argmax {runtime_logits[i][1]}; max abs logit diff {diff}")
+    print(f"step {i}: vanilla argmax {vanilla_logits[i][1]} vs flat argmax {runtime_logits[i][0]}")

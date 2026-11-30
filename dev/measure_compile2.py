@@ -27,10 +27,10 @@ fr = FlatRuntime(model, cache, capacity=4096, window=1024)
 print(f"FlatRuntime init: {time.time()-t0:.2f}s", flush=True)
 
 t0 = time.time()
-logits = fr.step(mx.array([mx.argmax(logits[0,-1]).item()], dtype=mx.int32))
+token = fr.step(mx.array([mx.argmax(logits[0,-1]).item()], dtype=mx.int32))
 print(f"flat step 1 (compile): {time.time()-t0:.2f}s", flush=True)
 
 for i in range(4):
     t0 = time.time()
-    logits = fr.step(mx.array([mx.argmax(logits[0,-1]).item()], dtype=mx.int32))
+    token = fr.step(mx.array([token.item()], dtype=mx.int32))
     print(f"flat step {i+2}: {(time.time()-t0)*1000:.1f}ms", flush=True)

@@ -149,7 +149,7 @@ def main():
         if _flat_ok:
             try:
                 from compiled_decode import FlatRuntime
-                fr = FlatRuntime(model, cache, capacity=4096, window=1024)
+                fr = FlatRuntime(model, cache, capacity=2560, window=1024)
                 if fr.can_handle(max_new_tokens):
                     flat = fr
                 else:
@@ -165,8 +165,7 @@ def main():
             if emitted >= max_new_tokens:
                 break
             if flat is not None:
-                logits = flat.step(mx.array([next_token], dtype=mx.int32))
-                next_token = mx.argmax(logits[0, -1], axis=-1).item()
+                next_token = flat.step(mx.array([next_token], dtype=mx.int32)).item()
             else:
                 cur = mx.array([next_token], dtype=mx.int32)[None]
                 if _BACKEND_LM:

@@ -187,3 +187,28 @@ Next
     worse). Prefill MLP (50% of TTFT) is the largest remaining lever; a grouped-expert-sorted prefill is
     the obvious next probe, but the sorted path already matches mlx_vlm and the gain is speculative.
 SESSION-REPORT-END
+
+## Session s007 (2026-11-27) — argmax in-graph, capacity 2560, bench fix
+- Hardening + one micro-optimization over s006 baseline (TTFT ~935 ms / TPS ~45.2 / prefix 57/128):
+  - flat compiled decode step now computes the argmax INSIDE the graph (step_fn returns the token id;
+    engine decode loop does `flat.step(...).item()` instead of `argmax(logits)`). This removes the
+    ~one-graph-output-marshal + sync per decode step. Step is now `(token_id, kv, conv, off, idx)`;
+    `FlatRuntime.step()` returns the scalar token id, `warm_compile()` evals only `token_id`.
+  - global KV-buffer capacity 4096 -> 2560 (smaller ring buffer, less zero-fill/mask work per step;
+    measured 21.61 ms/tok vs 22.07 at 4096 in bench_cap.py; global capacity must still cover
+    prompt+max_new_tokens, so the engine keeps a `can_handle()` guard and falls back to plain if exceeded).
+  - engine/run default decode loop verified: TTFT 941.1 ms / TPS 46.29 / prefix 57/128 / runs_identical=true.
+    ROUGE-L 0.5469 (dev prompt, unchanged), MMLU dev 0.73 (100 q, unchanged). bench_flat 128/128 IDENTICAL.
+- BUG found and fixed in dev/bench_flat.py (the IDENTICAL: False scare): the vanilla branch never
+  updated next_token from the vanilla forward (no argmax), so the comparison was meaningless. Fixed both
+  loops (warmup + timed). After the fix, IDENTICAL is True (128/128) and the window_size experiment
+  below is correctly ruled out as the cause.
+- window_size removal attempt (flat sliding branch, layers.py): removing `window_size=self.sliding_window`
+  from `mx.fast.scaled_dot_product_attention(...)` for the flat sliding path was tested in isolation, but
+  bench_flat was broken at the time so the measurement was meaningless. The bench fix shows the flat path
+  is IDENTICAL with window_size KEPT; the removal is unproven as a win, so it was REVERTED (kept as is).
+  The vanilla path is untouched and remains the reference.
+- DSpark path (mlx_vlm backend) unchanged; not the default. Engine still ships the flat compiled decode.
+- Stale artifacts cleaned: engine/run.mlx_lm.bak and engine/run.mlx_vlm.bak removed (no references);
+  dev/debug_flat.py and dev/measure_compile2.py updated to the new step signature.
+- vendor_lines_changed: 449 (3 mlx_lm files, unchanged from s006).

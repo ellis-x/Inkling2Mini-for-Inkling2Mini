@@ -31,19 +31,12 @@ vanilla_next = None
 cur = mx.array([next_token], dtype=mx.int32)[None]
 ref_logits = model(cur, cache=cache)
 mx.eval(ref_logits)
-flat_logits = fr.step(mx.array([next_token], dtype=mx.int32))
-mx.eval(flat_logits)
-print("vanilla step1 logits[0,-1,:5]:", ref_logits[0, -1, :5].tolist())
-print("flat    step1 logits[0,-1,:5]:", flat_logits[0, -1, :5].tolist())
-print("max abs diff:", mx.abs(ref_logits[0, -1].astype(mx.float32) - flat_logits[0, -1].astype(mx.float32)).max().item())
-print("vanilla argmax:", mx.argmax(ref_logits[0, -1]).item(), "flat argmax:", mx.argmax(flat_logits[0, -1]).item())
+flat_token = fr.step(mx.array([next_token], dtype=mx.int32))
+print("vanilla step1 argmax:", mx.argmax(ref_logits[0, -1]).item(), "flat step1 token:", flat_token.item())
 
 # second decode step
 cur2 = mx.array([mx.argmax(ref_logits[0, -1]).item()], dtype=mx.int32)[None]
 ref_logits2 = model(cur2, cache=cache)
 mx.eval(ref_logits2)
-flat2_token = mx.argmax(flat_logits[0, -1]).item()
-flat_logits2 = fr.step(mx.array([flat2_token], dtype=mx.int32))
-mx.eval(flat_logits2)
-print("step2 vanilla argmax:", mx.argmax(ref_logits2[0, -1]).item(), "flat argmax:", mx.argmax(flat_logits2[0, -1]).item())
-print("step2 max abs diff:", mx.abs(ref_logits2[0, -1].astype(mx.float32) - flat_logits2[0, -1].astype(mx.float32)).max().item())
+flat2_token = fr.step(mx.array([flat_token.item()], dtype=mx.int32))
+print("step2 vanilla argmax:", mx.argmax(ref_logits2[0, -1]).item(), "flat step2 token:", flat2_token.item())

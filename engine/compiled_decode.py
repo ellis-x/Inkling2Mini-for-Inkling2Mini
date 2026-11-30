@@ -189,6 +189,7 @@ def build_compiled_step(model, capacity, window):
         logits = logits.astype(mx.float32)
         logits = mx.tanh(logits / softcap) * softcap
         logits = logits[..., :unpadded]
+        token_id = mx.argmax(logits[:, 0, :].astype(mx.float32).reshape(-1))
 
         new_kv = []
         new_conv = []
@@ -204,7 +205,7 @@ def build_compiled_step(model, capacity, window):
                 new_idx.append(kv._idx)
             for s in conv.cache:
                 new_conv.append(s)
-        return logits, new_kv, new_conv, new_off, new_idx
+        return token_id, new_kv, new_conv, new_off, new_idx
 
     compiled = mx.compile(step_fn)
     meta = {
@@ -300,7 +301,7 @@ def extract_flat_state(text_model, caches, capacity, window):
 class FlatRuntime:
     """Owns the flat state for one prompt and steps the compiled graph."""
 
-    def __init__(self, model, caches, capacity=4096, window=1024):
+    def __init__(self, model, caches, capacity=2560, window=1024):
         text_model = model.model.language_model
         self.capacity = capacity
         self.window = window
@@ -316,22 +317,22 @@ class FlatRuntime:
         return int(self.off_flat[0][0])
 
     def step(self, token_idx):
-        """Run one decode step. token_idx: (1,) int32. Returns (logits, new temps)."""
-        logits, kv_new, conv_new, off_new, idx_new = self.compiled(
+        """Run one decode step. token_idx: (1,) int32. Returns the argmax token id."""
+        token_id, kv_new, conv_new, off_new, idx_new = self.compiled(
             token_idx, self.kv_flat, self.conv_flat, self.off_flat, self.idx_flat
         )
         self.kv_flat = kv_new
         self.conv_flat = conv_new
         self.off_flat = off_new
         self.idx_flat = idx_new
-        mx.eval(logits)
-        return logits
+        mx.eval(token_id)
+        return token_id
 
     def can_handle(self, max_new_tokens):
         return self.offset_now() + max_new_tokens <= self.capacity
 
 
-def warm_compile(model, capacity=4096, window=1024):
+def warm_compile(model, capacity=2560, window=1024):
     """Trigger the trace/compile of the flat step once at startup.
 
     Uses a small zero-state; the traced graph (and the compile cost) is what
@@ -368,5 +369,5 @@ def warm_compile(model, capacity=4096, window=1024):
             conv_flat.append(mx.zeros((1, 3, slot_dim), dtype=mx.bfloat16))
     compiled, _, _ = _get_compiled(model, capacity, window)
     token = mx.array([0], dtype=mx.int32)
-    logits, *_ = compiled(token, kv_flat, conv_flat, off_flat, idx_flat)
-    mx.eval(logits)
+    token_id, *_ = compiled(token, kv_flat, conv_flat, off_flat, idx_flat)
+    mx.eval(token_id)
