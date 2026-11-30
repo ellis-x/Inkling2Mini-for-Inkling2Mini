@@ -174,8 +174,11 @@ def main():
                 # Construct the session now (after the token print, hidden
                 # in the first decode step rather than in the TTFT path).
                 session = None
+                _m1 = False
                 if max_new_tokens > 1:
                     try:
+                        import moe_m1
+                        _m1 = moe_m1.patch()
                         from faststep import FlatSession, _default_capacity
                         capacity = _default_capacity(len(prompt), max_new_tokens)
                         if capacity is None:
@@ -188,6 +191,10 @@ def main():
                     except Exception as exc:
                         print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
                         session = None
+                    if session is None and _m1:
+                        import moe_m1
+                        moe_m1.unpatch()
+                        _m1 = False
                 if session is not None:
                     # Pipelined loop over the remaining tokens (2..max_new_tokens).
                     # Invariant: tok is the lazy device array for the next token
@@ -196,17 +203,22 @@ def main():
                     # overlaps the GPU execution of the current step.
                     printed = 1
                     tok = session.step_next_lazy(first_token.reshape(1))
-                    while printed < max_new_tokens:
-                        if printed < max_new_tokens - 1:
-                            next_token = session.step_next_lazy(tok.reshape(1))
-                        else:
-                            next_token = None
-                        t = int(tok.item())
-                        if t == eos:
-                            break
-                        print('{"t": ' + str(t) + '}', flush=True)
-                        printed += 1
-                        tok = next_token
+                    try:
+                        while printed < max_new_tokens:
+                            if printed < max_new_tokens - 1:
+                                next_token = session.step_next_lazy(tok.reshape(1))
+                            else:
+                                next_token = None
+                            t = int(tok.item())
+                            if t == eos:
+                                break
+                            print('{"t": ' + str(t) + '}', flush=True)
+                            printed += 1
+                            tok = next_token
+                    finally:
+                        if _m1:
+                            import moe_m1
+                            moe_m1.unpatch()
                     print(json.dumps({"done": True}), flush=True)
                     return
                 # fall through to the plain path (token 1 already printed).
@@ -232,38 +244,51 @@ def main():
             next_token = int(mx.argmax(logits[0, -1]).item())
             emitted = 0
             flat = None
-            while emitted < max_new_tokens:
-                if next_token == eos:
-                    break
-                print('{"t": ' + str(next_token) + '}', flush=True)
-                emitted += 1
-                if emitted >= max_new_tokens:
-                    break
-                if flat is None:
-                    try:
-                        from faststep import FlatSession, _default_capacity
-                        capacity = _default_capacity(len(prompt), max_new_tokens)
-                        if capacity is None:
-                            raise RuntimeError("prompt too long for flat decode")
-                        session = FlatSession(model, cache, capacity=capacity, window=1024)
-                        if session.can_handle(max_new_tokens - emitted):
-                            flat = session
-                        else:
-                            print("flat path: prompt+max_new exceeds capacity; plain fallback",
-                                  file=sys.stderr, flush=True)
-                    except Exception as exc:
-                        print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
-                        flat = None
-                if flat is not None:
-                    nxt_token = flat.step_next(mx.array([next_token], dtype=mx.int32))
-                else:
-                    cur = mx.array([next_token], dtype=mx.int32)[None]
-                    logits = last_row_logits(cur, cache)
-                    mx.eval(logits)
-                    nxt_token = int(mx.argmax(logits[0, -1]).item())
-                next_token = nxt_token
+            _m1 = False
+            try:
+                while emitted < max_new_tokens:
+                    if next_token == eos:
+                        break
+                    print('{"t": ' + str(next_token) + '}', flush=True)
+                    emitted += 1
+                    if emitted >= max_new_tokens:
+                        break
+                    if flat is None:
+                        try:
+                            import moe_m1
+                            _m1 = moe_m1.patch()
+                            from faststep import FlatSession, _default_capacity
+                            capacity = _default_capacity(len(prompt), max_new_tokens)
+                            if capacity is None:
+                                raise RuntimeError("prompt too long for flat decode")
+                            session = FlatSession(model, cache, capacity=capacity, window=1024)
+                            if session.can_handle(max_new_tokens - emitted):
+                                flat = session
+                            else:
+                                print("flat path: prompt+max_new exceeds capacity; plain fallback",
+                                      file=sys.stderr, flush=True)
+                        except Exception as exc:
+                            print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
+                            flat = None
+                        if flat is None and _m1:
+                            import moe_m1
+                            moe_m1.unpatch()
+                            _m1 = False
+                    if flat is not None:
+                        nxt_token = flat.step_next(mx.array([next_token], dtype=mx.int32))
+                    else:
+                        cur = mx.array([next_token], dtype=mx.int32)[None]
+                        logits = last_row_logits(cur, cache)
+                        mx.eval(logits)
+                        nxt_token = int(mx.argmax(logits[0, -1]).item())
+                    next_token = nxt_token
+            finally:
+                if _m1:
+                    import moe_m1
+                    moe_m1.unpatch()
             print(json.dumps({"done": True}), flush=True)
             return
+
         # plain path (ENGINE_FLAT=0)
         mx.eval(logits)
         next_token = int(mx.argmax(logits[0, -1]).item())

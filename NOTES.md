@@ -1051,3 +1051,149 @@ tok1-32 matches the s029 baseline ([200008, 371, 150409, 171960, 149887,
 - In-graph commit machinery (rewind cursors to accepted position, ring
   save/restore, conv state): out of budget.
 
+## Session s031 — vendored inkling-mlx M=1 MoE kernel (opt-in, NOT shipped as default)
+
+Context: s030 left the flat engine at ~57-63 tok/s (TTFT ~851 ms), GPU-bound
+at ~15-17 ms/step vs a ~10.5 ms byte floor; the MoE experts (~6 ms of it) are
+the biggest recoverable piece. This session ports an existing, published
+kernel instead of writing one: github.com/Balllvin/inkling-mlx (MIT licence,
+an MLX + Metal engine for this exact model on M5 chips). Its
+src/inkling_mlx/moe_kernels.py has `moe_m1_experts`: pure Python + mx.fast.metal_kernel source strings (no dylib), one expert per threadgroup, an inline NVFP4 dot (dot8_nvfp4) and an MXFP8 branch, a fused gate/up + softcapped SwiGLU kernel then a down-projection kernel; returns unweighted per-slot outputs (routing weights applied by the caller, as today). The repo reports ~97-99% of DRAM bandwidth.
+
+The repo's source describes a weight layout (packed E2M1 eight per uint32,
+gate/up rows interleaved, FP8 E4M3 scales per 16 along K, per-expert global
+scale; MXFP8: E4M3 four per uint32, E8M0 scale per 32); the actual probe of
+the loaded runtime model (all 48 visits) showed the mlx_lm runtime layout is
+IDENTICAL (same packed uint32/uint8/f32 arrays, same per-visit shapes). So
+the "repack" is an identity verification, not a storage transformation; the
+kernel reads the same packed arrays the uncompiled path uses.
+
+### Provenance and vendored code
+
+- Clone: /Users/Shared/inkling2/artifacts/s031/inkling-mlx @ e9c9113bb6478047a703ea5ca6f75523a3fee5ed
+  (2026-11-25).
+- Vendored ONLY: `moe_m1_experts` + the 4 kernel sources + decoder header +
+  `_mk`/`_get_caps`. Nothing else from the repo (no prompts, data, benchmarks,
+  grouped/native kernels, CLI). LICENSE (MIT) + PROVENANCE.md: engine/vendor/inkling_mlx/.
+
+### Integration
+
+- New engine/moe_m1.py: master switch ENGINE_MOE_M1=1 (DEFAULT OFF — see gate
+  decision), ENGINE_MOE_M1_NVFP4 / ENGINE_MOE_M1_MXFP8 sub-switches (default
+  "1"; both ON when the master is ON). Class-level SparseMoeBlock.__call__ patch
+  (special methods resolve on the type, not the instance). Per visit, the
+  weight mode (w13.mode) routes to the NVFP4 or MXFP8 sub-switch; visits
+  that fail the sub-switch fall back to the unpatched path. L>1 falls back
+  to the unpatched path (prefill).
+- Wiring (engine/run): pipelined path (default) and sync flat path both patch
+  before the FlatSession is constructed and restore in finally; prefill,
+  plain, logprob and draft paths stay unpatched (the prefill has already run
+  before the patch is installed). dev/drift_measure.py: the config loop patches
+  only when moe_m1._enabled() is truthy; baseline always unpatched.
+
+### Repack check
+
+Identity (runtime layout == kernel's expected layout — see above); verified
+per-visit by printing mode/shapes for all 48 visits (visits 0-43 NVFP4,
+44-47 MXFP8). No storage transformation is needed; the kernel reads the same
+arrays the uncompiled path uses. The real captures and random inputs below are
+the numerical check.
+
+### Unit test — real captures (all 48 visits)
+
+Harness: capture 5 decode steps (240 real l1 captures), kernel vs unpatched
+with the same router and combine:
+- per-slot  abs max 7.812e-03 (mean 6.958e-04), rel max 2.206e-01 (mean 6.975e-03)
+- layer     abs max 6.223e-02 (mean 1.420e-02), rel max 3.321e-01 (mean 1.456e-02)
+- MXFP8 subset (visits 44-47): abs max 1.953e-03 (mean 5.200e-04),
+                              layer abs max 5.240e-02 (mean 1.123e-02)
+
+### Unit test — random inputs (48 visits)
+
+/tmp/_rand_m1_test.py (random x ~ N(0, 0.1), real router, kernel vs unpatched):
+- layer output abs max 2.392e-04 (mean 1.442e-04), rel max 4.961e-02 (mean 7.012e-03)
+- all 48 visits individually in the 1.2-2.4e-04 abs / 3.5-5e-03 rel band
+  (the worst rel=4.96e-02 is visit 36, one bf16-noisy row).
+
+### Timing (in-process, flat step, median of 30, warmup 5)
+
+Full-kernel path:   default 22.81 ms (no-mlp 15.70 -> mlp est 7.11 ms)
+                   kernel 21.18 ms (no-mlp 15.69 -> mlp est 5.49 ms):  delta -1.63 ms/step (+7.2%)
+MXFP8-only path:   default 23.98 ms (no-mlp 16.01 -> mlp est 7.97 ms)
+                   kernel 22.24 ms (no-mlp 16.08 -> mlp est 6.16 ms):  delta -1.74 ms/step (+7.3%)
+
+### Smoke test
+
+Engine, speed prompt: tokens identical to the default path with the kernel
+on ("moe_m1: kernel path engaged" printed); speed-probe runs show
+runs_identical=true and common_prefix_with_reference 57/128 (same as the
+default engine).
+
+### Gate — full switch (ENGINE_MOE_M1=1): FAIL
+
+dev/drift_measure.py, 24 windows x 128 tokens:
+- n_divergent: 11/24 (default 2/24 — bar is <=3/24)
+- mean ROUGE-L: 0.8932 (bar >=0.97) — FAIL; min 0.2769
+- mean top-1: 0.997456 (bar >=0.995) — passes; min 0.963361
+- first_div distribution: [14,31,43,43,51,53,67,74,99,100,102,128,128,128,128,128,128,128,128,128,128,128,128,128]
+Speed (engine-level probes, 3 runs, default engine vs shipped default):
+median TTFT 922.1 (default) vs 893.8 (kernel); median TPS 53.84 vs 54.16
+(+0.6%) — far short of the >=5% bar. Interleaved A/B pairs under this machine's heavy contention
+(default vs kernel, 3 pairs): TPS 47.20/49.55/48.65 default (median 48.65) vs
+45.63/49.63/49.29 kernel (median 49.29, +1.3%); TTFT 964.2/1326.6/1765.5
+default (median 1326.6) vs 1085.2/1506.3/1869.7 kernel (median 1506.3 — worse).
+
+### Gate — MXFP8-only sub-switch (ENGINE_MOE_M1_NVFP4=0): fidelity PASS, speed FAIL
+
+dev/drift_measure.py:
+- n_divergent: 2/24 (windows 16 and 78 — the same two windows as the shipped
+  default), median first_div 128 (min 16, max 128)
+- mean ROUGE-L: 0.9733 (identical to the shipped default, bar >=0.97) — PASS
+- min ROUGE-L: 0.5211 (same as default)
+- mean top-1: 0.997456 (identical to default), min 0.963361
+- 128 dev tokens vs reference: identical token stream to default (same 2/24 windows)
+- Speed: NOT >=5% — the interleaved and non-interleaved numbers above are the
+  MXFP8-only numbers; engine-level TPS delta is +0.6% to +1.3%, TTFT roughly
+  flat to worse. In-process step timing says -1.74 ms/step (+7.3%), but the
+  engine is pipelined/async over a dedicated stream, so isolated step-timing
+  does not translate: the honest engine-level number is ~+1%.
+- MMLU (prefill path): 0.73 (dev 100 q) — unchanged, matches s030. PASS.
+
+### Decision: ship OFF (opt-in)
+
+The gate requires ALL of: fidelity <=3/24 + ROUGE-L >=0.97 + top-1 >=0.995,
+128-token ROUGE-L no lower than default, mmlu no lower, >=5% TPS with TTFT
+not worse, and prose/non-English smokes. The full switch fails fidelity AND
+speed; the MXFP8-only sub-switch passes fidelity but does NOT clear the 5%
+speed bar at engine level. Shipping it by default would mean shipping an
+overclaim (or papering over the TTFT regression). So: the default engine is
+the s030 config (8-bit attention layers 18-23, no kernel). The kernel stays
+wired and available behind ENGINE_MOE_M1=1 (+ ENGINE_MOE_M1_NVFP4=0 for the
+MXFP8-only variant, which passes fidelity).
+
+MMLU (default config, 100 questions, choice_logprobs): 0.73 — unchanged, matches the s030 reference (0.73).
+
+Prose + non-English smoke (both configs, own dev prompts): english-prose
+56 tokens in / 48 new: TTFT 199.0 ms / 201.7 ms (kernel 0 / 1), TPS 54.24 / 53.70,
+head [68014, 2603, 150580, 11, 149878, 153639, 153085, 257] — identical;
+non-english (Spanish) 50 tokens in / 48 new: TTFT 188.9 / 194.8, TPS 51.81 / 52.71,
+head [220, 62591, 11, 155032, 153918, 158420, 11, 149886] — identical. Both
+prompts run and are no slower (kernel delta within noise).
+
+### The grouped-MoE question (recorded)
+
+The repo also ships `moe_grouped_tiles` ("0.000000 bit-exact vs M=1", mt=4,
+sg_w13=4/sg_w2=4 for m<=8; mt=8 for m<=112) — fused compact-tile grouped MoE
+for the multi-row verify step. Two honest readings:
+(a) bit-exactness vs THE REPO'S OWN M=1 kernel path — NOT vs our current
+default (gather_qmm) path, and NOT vs mlx_lm; (b) it fixes only the expert
+matmul portion of the L=4 step. Even if wired (it is NOT vendored — the
+workspace only vendors the M=1 path), it would not make the L=4 verify step
+batch-invariant: s030 measured that the L=4 compiled step agrees with
+sequential L=1 steps on only 85% of argmaxes — driven by the M=4 heads-prepare
+/ convs / norms / q/k/v/o / rel / lm_head chain (bf16 low-bit differences
+compounding through 48 visits), not by the MoE. Grouped MoE would contribute
+only the expert half of that gap. Verdict: NOT worth vendoring/wiring this
+session; it would only keep the same structural blocker. Note for later
+sessions: the flat L=1 engine (default) is what the hidden eval measures;
+the L=4 path is speculation-only and already rejected by s030.

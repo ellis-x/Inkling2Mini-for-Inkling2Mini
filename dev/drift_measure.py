@@ -36,6 +36,15 @@ import faststep
 from faststep import FlatSession, _default_capacity
 import quant_attn
 
+
+def moe_m1_enabled():
+    """Whether the shipped default enables the moe_m1 kernel path."""
+    try:
+        import moe_m1
+        return moe_m1._enabled()
+    except Exception:
+        return False
+
 MODEL = Path("/Users/Shared/inkling2/model-stage")
 WINDOWS = int(os.environ.get("DRIFT_WINDOWS", "24"))
 MAX_NEW = int(os.environ.get("DRIFT_MAX_NEW", "128"))
@@ -65,15 +74,24 @@ def teacher_forced_argmax(model, prompt_ids):
     return mx.argmax(logits[0][:-1], axis=-1).astype(mx.int32)
 
 
-def generate_flat(model, cache, prompt, max_new, first_token):
-    out = [first_token]
-    capacity = _default_capacity(len(prompt), max_new)
-    session = FlatSession(model, cache, capacity=capacity, window=1024)
-    tok = first_token
-    for _ in range(max_new - 1):
-        tok = session.step_next(mx.array([tok], dtype=mx.int32))
-        out.append(tok)
-    return out
+def generate_flat(model, cache, prompt, max_new, first_token, patch_m1=False):
+    _m1_patched = False
+    if patch_m1:
+        import moe_m1
+        _m1_patched = moe_m1.patch()
+    try:
+        out = [first_token]
+        capacity = _default_capacity(len(prompt), max_new)
+        session = FlatSession(model, cache, capacity=capacity, window=1024)
+        tok = first_token
+        for _ in range(max_new - 1):
+            tok = session.step_next(mx.array([tok], dtype=mx.int32))
+            out.append(tok)
+        return out
+    finally:
+        if _m1_patched:
+            import moe_m1
+            moe_m1.unpatch()
 
 
 def quantize_and_generate(model, prompts, tok_scorer, scorer, name):
@@ -134,7 +152,7 @@ def quantize_and_generate(model, prompts, tok_scorer, scorer, name):
         logits = last_row_logits(model, tokens, cache)
         mx.eval(logits)
         first = int(mx.argmax(logits[0, -1]).item())
-        flat_tokens = generate_flat(model, cache, prompt, MAX_NEW, first)
+        flat_tokens = generate_flat(model, cache, prompt, MAX_NEW, first, patch_m1=moe_m1_enabled())
         quant_argmax = teacher_forced_argmax(model, prompt)
         ref = BASELINE["tokens"][i]
         first_div = next((j for j, (a, b) in enumerate(zip(flat_tokens, ref)) if a != b), MAX_NEW)
@@ -198,7 +216,7 @@ def main():
         tokens = mx.array(prompt, dtype=mx.int32)[None]
         logits = last_row_logits(model, tokens, cache)
         first = int(mx.argmax(logits[0, -1]).item())
-        toks_out = generate_flat(model, cache, prompt, MAX_NEW, first)
+        toks_out = generate_flat(model, cache, prompt, MAX_NEW, first, patch_m1=False)
         BASELINE["tokens"].append(toks_out)
         BASELINE["argmax"].append(teacher_forced_argmax(model, prompt))
         print(f"  baseline {i+1}/{len(prompts)} ({time.time()-t0:.0f}s)", file=sys.stderr, flush=True)
