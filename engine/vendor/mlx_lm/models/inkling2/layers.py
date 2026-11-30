@@ -44,6 +44,45 @@ def _use_kernels() -> bool:
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
+def _heads_kernel_prepare(query_states, key_states, value_states, relative_states,
+                          q_scale, r_scale, threshold, rel_threshold, eps):
+    """Fused q/k/v/r clip via the Metal kernel (bit-identical to the mlx_lm ops).
+
+    Returns None off Metal/unsupported cases so callers fall back.
+    """
+    if not _use_kernels():
+        return None
+    B, L, heads, dim = query_states.shape
+    kv_heads = key_states.shape[2]
+    r = relative_states
+    if (
+        B != 1
+        or not (1 <= L <= 8)
+        or dim != 128
+        or key_states.shape != (B, L, kv_heads, dim)
+        or value_states.shape != key_states.shape
+        or r.shape != (B, L, heads, 16)
+        or q_scale.shape != (heads, dim)
+        or r_scale.shape != (heads, 16)
+        or query_states.dtype != mx.bfloat16
+        or key_states.dtype != mx.bfloat16
+        or value_states.dtype != mx.bfloat16
+        or r.dtype != mx.bfloat16
+        or q_scale.dtype != mx.bfloat16
+        or r_scale.dtype != mx.bfloat16
+    ):
+        return None
+    try:
+        from mlx_lm.models.inkling2.kernels import prepare_attention_heads
+
+        return prepare_attention_heads(
+            query_states, key_states, value_states, r,
+            q_scale, r_scale, threshold, rel_threshold, eps,
+        )
+    except Exception:
+        return None
+
+
 def unweighted_rms_norm(x: mx.array, eps: float = 1e-6) -> mx.array:
     return mx.fast.rms_norm(x, None, eps)
 
@@ -65,6 +104,30 @@ def _softcapped_swiglu(
     gate_capped = mx.tanh(gate / gate_softcap) * gate_softcap
     up_capped = mx.tanh(up / up_softcap) * up_softcap
     return (gate_capped * mx.sigmoid(gate) * up_capped).astype(input_dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def _combine_experts(expert_states: mx.array, routing_weights: mx.array) -> mx.array:
+    return (expert_states.astype(mx.float32) * routing_weights[..., None]).sum(axis=-2)
+
+
+@partial(mx.compile, shapeless=True)
+def _message_gate_fused(
+    hidden_states: mx.array,
+    message: mx.array,
+    down_weight: mx.array,
+    forget_weight: mx.array,
+    gate_weight: mx.array,
+) -> mx.array:
+    states = mx.concatenate(
+        [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
+        axis=-1,
+    )
+    states = mx.matmul(states.astype(down_weight.dtype), down_weight.T)
+    states = states.astype(mx.float32)
+    forget_gate = mx.tanh(mx.matmul(states, forget_weight.T))
+    message_gate = mx.tanh(mx.matmul(states, gate_weight.T))
+    return (1 - forget_gate) * hidden_states + message_gate * message
 
 
 class L2Clip(nn.Module):
@@ -132,6 +195,25 @@ class ShortConvolution(nn.Module):
         conv_mask: mx.array | None,
     ) -> tuple[mx.array, mx.array]:
         K = self.kernel_size
+        B, L, C = hidden_states.shape
+        if (
+            conv_mask is None
+            and hidden_states.dtype == mx.bfloat16
+            and K == 4
+            and B == 1
+            and C % 128 == 0
+        ):
+            if conv_state is None:
+                conv_state = mx.zeros((B, K - 1, C), hidden_states.dtype)
+            try:
+                from mlx_lm.models.inkling2.kernels import short_conv
+
+                fused = short_conv(conv_state, self.conv1d.weight, hidden_states)
+                if fused is not None:
+                    out, window = fused
+                    return out, window
+            except Exception:
+                pass
         residual = hidden_states.astype(mx.float32)
         window = _conv_input(hidden_states, conv_state, conv_mask, K)
         # As the reference, the conv runs in the weight dtype.
@@ -181,6 +263,10 @@ def _positions(offset, length: int) -> mx.array:
 
 def _key_positions(cache: Any, num_keys: int, num_queries: int, end) -> mx.array:
     k = mx.arange(num_keys)
+    if getattr(cache, "_flat_layout", False):
+        # Flat preallocated buffer: keys live at slots [0, offset), so the
+        # buffer slot index IS the original position.
+        return k
     if num_queries == 1 and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
         # A decode step writes in place, so the keys can be rotated.
         k = (k - cache._idx) % num_keys
@@ -283,12 +369,20 @@ class Attention(nn.Module):
         key_states = key_states.reshape(B, L, self.num_key_value_heads, -1)
         value_states = value_states.reshape(B, L, self.num_key_value_heads, -1)
         relative_states = relative_states.reshape(B, L, self.num_heads, -1)
-        query_states = self.q_l2_clip(query_states)
-        key_states = self.k_l2_clip(key_states)
-        value_states = unweighted_rms_norm(
-            value_states.astype(mx.float32), self.eps
-        ).astype(value_states.dtype)
-        relative_states = self.rel_l2_clip(relative_states)
+        prepared = _heads_kernel_prepare(
+            query_states, key_states, value_states, relative_states,
+            self.q_l2_clip.scale, self.rel_l2_clip.scale,
+            self.q_l2_clip.threshold, self.rel_l2_clip.threshold, self.eps,
+        )
+        if prepared is not None:
+            query_states, key_states, value_states, relative_states = prepared
+        else:
+            query_states = self.q_l2_clip(query_states)
+            key_states = self.k_l2_clip(key_states)
+            value_states = unweighted_rms_norm(
+                value_states.astype(mx.float32), self.eps
+            ).astype(value_states.dtype)
+            relative_states = self.rel_l2_clip(relative_states)
         if tau is not None:
             query_states = (query_states.astype(mx.float32) * tau).astype(
                 query_states.dtype
@@ -329,18 +423,55 @@ class Attention(nn.Module):
                 key_start=key_start,
             )
 
-        query_positions = _positions(end - L, L)
-        key_positions = _key_positions(cache, S, L, end)
+        shared = getattr(cache, "_shared_distance", None)
+        ring_full = getattr(cache, "_ring_full", False)
+        if shared is not None and ring_full and B == 1 and L == 1:
+            # Full flat ring: precomputed slot distances are correct and every
+            # slot is a real key, so the positional bias alone is the mask.
+            distance = shared
+            query_positions = None
+            key_positions = None
+        else:
+            # Partial-ring or vanilla path: compute positions per-slot.
+            query_positions = _positions(end - L, L)
+            key_positions = _key_positions(cache, S, L, end)
+            distance = None
+
         if L == 1 and B == 1:
             # The fused attention takes the sinks of one row.
-            distance = query_positions.reshape(1) - key_positions.reshape(S)
+            if distance is None:
+                distance = query_positions.reshape(1) - key_positions.reshape(S)
             R = position_bias.shape[-1]
             bias = mx.take(position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1)
             bias = mx.where(distance < R, bias, mx.zeros_like(bias))
-            visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
-            if self.sliding_window:
-                visible = visible & (distance < self.sliding_window)
+            if getattr(cache, "_flat_kv", False) and self.sliding_window and getattr(cache, "_ring_full", False):
+                # Flat sliding buffers hold exactly the last `window` keys,
+                # so every slot is visible: the mask is the bias itself.
+                attn_output = mx.fast.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    scale=self.scaling,
+                    mask=bias.astype(query.dtype)[None, :, None, :],
+                    sinks=sinks[0, 0].astype(query.dtype),
+                    window_size=self.sliding_window,
+                    force_fused=True,
+                )
+                return attn_output.transpose(0, 2, 1, 3)
+            if getattr(cache, "_flat_kv", False) and not getattr(cache, "_flat_layout", False):
+                # Partial flat sliding ring: exact slot-position visibility.
+                visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
+                if self.sliding_window:
+                    visible = visible & (distance < self.sliding_window)
+            elif getattr(cache, "_flat_kv", False):
+                # Fully-populated flat buffers mask padding by distance >= 0.
+                visible = distance >= 0
+            else:
+                visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
+                if self.sliding_window:
+                    visible = visible & (distance < self.sliding_window)
             mask = mx.where(visible, bias, -mx.inf).astype(query.dtype)
+            is_flat_global = getattr(cache, "_flat_layout", False)
             attn_output = mx.fast.scaled_dot_product_attention(
                 query,
                 key,
@@ -348,6 +479,7 @@ class Attention(nn.Module):
                 scale=self.scaling,
                 mask=mask[None, :, None, :],
                 sinks=sinks[0, 0].astype(query.dtype),
+                force_fused=getattr(cache, "_flat_kv", False) and is_flat_global,
             )
             return attn_output.transpose(0, 2, 1, 3)
 
@@ -525,8 +657,11 @@ class SparseMoeBlock(nn.Module):
             hidden_states = sum_gradients(group)(hidden_states)
         selected_experts, routing_weights = self.gate(hidden_states)
         expert_states = self.experts(hidden_states, selected_experts)
-        expert_states = expert_states.astype(mx.float32) * routing_weights[..., None]
-        final_hidden_states = expert_states.sum(axis=-2)
+        if hidden_states.shape[1] > 1:
+            final_hidden_states = _combine_experts(expert_states, routing_weights)
+        else:
+            expert_states = expert_states.astype(mx.float32) * routing_weights[..., None]
+            final_hidden_states = expert_states.sum(axis=-2)
         if group is not None:
             final_hidden_states = mx.distributed.all_sum(
                 final_hidden_states, group=group
@@ -570,6 +705,14 @@ class MessageGate(nn.Module):
         self.message_gate_proj = nn.Linear(rank, dims, bias=False)
 
     def __call__(self, hidden_states: mx.array, message: mx.array) -> mx.array:
+        if hidden_states.shape[1] > 1:
+            return _message_gate_fused(
+                hidden_states,
+                message,
+                self.down_proj.weight,
+                self.forget_gate_proj.weight,
+                self.message_gate_proj.weight,
+            )
         states = mx.concatenate(
             [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
             axis=-1,

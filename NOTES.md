@@ -1,6 +1,58 @@
-# Notes — Inkling-2-Mini engine (s012)
+# Notes — Inkling-2-Mini engine (s016)
+
+## Session s016 — port s015's fused decode/prefill kernels onto the s012 line
+Starting point: s012 (flat compiled decode, vendored mlx_lm). Paired baseline (s012, same
+machine, same prompt): TTFT ~951 ms, TPS ~43.1, prefix 57/128, MMLU dev 0.73.
+
+### What was ported (and verified)
+Decode-side (kernels already existed in this tree since s012, now wired through the flat step):
+- Fused `prepare_attention_heads` Metal kernel (B==1, 1<=L<=8, dim=128, bf16): one kernel does
+  q/k/r l2-clips (+scales) and V unweighted RMSNorm. Bit-identical to the mlx_lm ops (unit test
+  in dev/unit_kernels.py: maxdiff 0.000e+00). Wired in Attention._attend with an eager fallback.
+- Fused `short_conv` Metal kernel (B==1, K==4, C%128==0, bf16, conv_mask None), both decode
+  and prefill (single-sequence, mask is None). Bit-identical (unit test: 0.000e+00 across
+  L in {1,4,8,1024} x C in {1024,2304}).
+- `_flat_layout` + `_key_positions` early return (flat buffer slot == original position).
+- `_shared_distance` computed once per step (sliding layers share a window/cursor), gated on
+  trace-time `_ring_full` (full ring only — partial rings fall back to the exact per-slot
+  visibility formula).
+- Mask-free sliding path: mask=bias + window_size + force_fused=True (full-ring flat only).
+- Global flat path: visible = distance >= 0 (fully-populated buffers only) + force_fused=True.
+
+Prefill-side (new this session):
+- `_message_gate_fused` (mx.compile, shapeless, gated on L>1) — MessageGate body fused into
+  one graph. Decode path (L==1) stays eager, bit-identical to the flat trace.
+- `_combine_experts` (mx.compile, shapeless, gated on L>1) — float32 scale + sum over the
+  expert dim fused into one graph.
+
+### Measured (same machine, 2224-token dev prompt, ceiling = prefix 57/128 vs reference)
+- s012 baseline: TTFT ~951 ms, TPS ~43.1
+- after decode-side port: TTFT 954.4 ms, TPS 48.1, prefix 57/128
+- after prefill-side ops (final probe): TTFT 859.8 ms, TPS 49.1, prefix 57/128,
+  runs_identical=true (prior run: 884.1 ms / 47.9 — run-to-run variance)
+- score estimate vs llama.cpp (~51 TPS / ~1.75 s TTFT): sqrt(49.1/51 x 1.75/0.86) = sqrt(1.95) = 1.40
+- dev MMLU (100 q, choice_logprobs): 0.73 (matches s012's 0.73)
+- flat vs plain 31-token prompt: identical divergence signature (plain=68014, flat=198 at
+  token 2 — pre-existing s012 behavior, unchanged by this port)
+
+### Profiling (after the ports)
+Full 22.7 ms/step (steady ~20.3). Skipping a section shows the time it costs: MLP -6.4 ms
+(experts via mx.gather_qmm NVFP4; custom qmm kernels rejected before), lm_head -2.0 ms,
+argmax/softcap tail -2.0 ms, attention -1.7 ms, router -1.4 ms, convs -0.1 ms,
+norms/embed ~0. First warm step 53.5 ms; FlatSession construction only ~11-13 ms (extraction).
+Steady-state ~20.3 ms/step = 49 TPS.
+
+### Deliberately NOT done (risk > reward, keep output identical to plain greedy)
+- Quantized lm_head (s015's ENGINE_QHEAD_BITS, env-gated, default 0): quantized matmul is not
+  bit-identical; hidden-prefix/MMLU gates could break. Skipped.
+- Custom argmax/softcap kernels: this engine's history of custom kernels is mixed; the
+  mlx .fast.scaled_dot_product_attention and gather_qmm are already well-tuned.
+- warm_compile at startup: construction is only ~11-13 ms (extraction); trace lands in the
+  first untimed warm-up. Not needed.
+- JIT kernel changes for prefill (relative_attention, conv): already fused from s012.
 
 ## Task
+
 Build the fastest correct local inference engine for Inkling-2-Mini (NVFP4) on Apple M5 Max,
 beat llama.cpp (b12782 + Metal FA). Scored by hidden MLPerf-client-style eval (TTFT, TPS, 128 greedy
 tokens, ~2.3K-token prompts) subject to output-fidelity/MMLU/no-prompt-specialisation gates.

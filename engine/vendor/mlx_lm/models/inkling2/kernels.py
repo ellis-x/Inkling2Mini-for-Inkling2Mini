@@ -7,6 +7,8 @@ from mlx_lm.kernels.common import row_threads, scalar
 __all__ = [
     "depth_attention",
     "relative_attention",
+    "short_conv",
+    "prepare_attention_heads",
 ]
 
 
@@ -320,3 +322,178 @@ def relative_attention(
         output_shapes=[(B, L, Hq, D)],
         output_dtypes=[q.dtype],
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# Fused short convolution (decode path).
+# One kernel per ShortConvolution: conv over [state, x] + residual + 1/sqrt(K+1).
+# Numerically identical to the vanilla ShortConvolution path (bf16 conv output
+# before the fp32 residual add).
+# ---------------------------------------------------------------------------
+from functools import lru_cache
+import math as _math
+
+
+@lru_cache(maxsize=None)
+def _short_conv_kernel_src(write_window):
+    source = r"""
+        uint i = thread_position_in_grid.x;
+        int B = x_shape[0], L = x_shape[1], C = x_shape[2];
+        if (i >= B * L * C) return;
+        int c = i % C, t = (i / C) % L, b = i / (C * L);
+        float value = 0;
+        for (int j = 0; j < W; ++j) {
+            int p = t + j - W + 1;
+            float xv = p < 0
+                ? float(state[b * state_strides[0] + (p + W - 1) * state_strides[1] + c * state_strides[2]])
+                : float(x[b * x_strides[0] + p * x_strides[1] + c * x_strides[2]]);
+            float w = float(weight[c * weight_strides[0] + j * weight_strides[1]]);
+            value = value + xv * w;
+        }
+        float input = float(x[b * x_strides[0] + t * x_strides[1] + c * x_strides[2]]);
+        // Match the BF16 convolution output before the FP32 residual add.
+        float conv_out = float(T(value));
+        out[i] = OT((conv_out + input) / divisor);
+        if (WRITE_WINDOW) {
+            int base = b * (W - 1 + L) * C + c;
+            window[base + (W - 1 + t) * C] = OT(input);
+            if (t == 0) {
+                for (int j = 0; j < W - 1; ++j) {
+                    window[base + j * C] = OT(float(state[b * state_strides[0] + j * state_strides[1] + c * state_strides[2]]));
+                }
+            }
+        }
+    """
+    outputs = ["out", "window"] if write_window else ["out"]
+    return mx.fast.metal_kernel(
+        name=f"fused_short_conv_{int(write_window)}",
+        input_names=["state", "weight", "x", "divisor"],
+        output_names=outputs,
+        ensure_row_contiguous=False,
+        compile_options={"math_mode": "safe"},
+        source=source,
+    )
+
+
+def short_conv(state, weight, x, write_window=True):
+    """Fused short convolution: conv over [state, x] + residual + 1/sqrt(K+1).
+
+    Returns (out, window) or just out when write_window=False. Numerically
+    identical to the mlx_lm ShortConvolution path (bf16 conv output, then
+    fp32 residual add and scale).
+    """
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    K = weight.shape[1]
+    divisor = mx.array(_math.sqrt(K + 1), mx.float32)
+    shapes, dtypes = [x.shape], [x.dtype]
+    outputs = _short_conv_kernel_src(write_window)(
+        inputs=[state, weight, x, divisor],
+        template=[
+            ("T", x.dtype),
+            ("OT", x.dtype),
+            ("W", K),
+            ("WRITE_WINDOW", write_window),
+        ],
+        grid=(x.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=shapes + ([(x.shape[0], K - 1 + x.shape[1], x.shape[2])] if write_window else []),
+        output_dtypes=dtypes + ([x.dtype] if write_window else []),
+    )
+    return outputs
+
+
+# ---------------------------------------------------------------------------
+# Fused attention heads prepare (q/k/v/r clip + value RMSNorm).
+# One Metal kernel: q/k/r l2-clip (+scales) and V unweighted RMSNorm.
+# Bit-identical to the mlx_lm ops on q/k/v/r.
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=1)
+def _prepare_attention_heads_kernel():
+    return mx.fast.metal_kernel(
+        name="inkling2_prepare_attention_heads",
+        input_names=["q", "k", "v", "r", "q_scale", "r_scale", "params"],
+        output_names=["qo", "ko", "vo", "ro"],
+        compile_options={"math_mode": "safe"},
+        source=r"""
+        // One SIMD group per row and head. Inputs are row-contiguous BF16.
+        const uint lane = thread_index_in_simdgroup;
+        const uint heads = q_shape[2], kv_heads = k_shape[2];
+        const uint slot = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        if (slot >= heads + 2 * kv_heads) {
+            if (lane >= 16) return;
+            const uint head = slot - heads - 2 * kv_heads;
+            const uint base = (row * heads + head) * 16;
+            // MLX sums a 16-element relative-position head sequentially.
+            float sum = 0, own = 0;
+            for (uint i = 0; i < 16; ++i) {
+                float x = float(r[base + i]) * float(r_scale[head * 16 + i]);
+                const float square = x * x;
+                sum += square;
+                if (i == lane) own = x;
+            }
+            float factor = params[1] / (metal::precise::sqrt(sum) + 1e-6f);
+            ro[base + lane] = bfloat16_t(own * (factor > 1.0f ? 1.0f : factor));
+            return;
+        }
+        const bool query = slot < heads;
+        const bool value = slot >= heads + kv_heads;
+        const uint head = query ? slot : slot - heads - (value ? kv_heads : 0);
+        const uint offset = head * 128 + lane * 4;
+        const uint base = row * (query ? heads : kv_heads) * 128 + offset;
+        auto input = query ? q : (value ? v : k);
+        auto output = query ? qo : (value ? vo : ko);
+        // Match MLX's 128-wide reduction: four consecutive squares per lane,
+        // followed by a SIMD sum. Keep the square's FP32 rounding point.
+        float xs[4], sum = 0;
+        for (uint i = 0; i < 4; ++i) {
+            xs[i] = float(input[base + i]);
+            if (query) xs[i] *= float(q_scale[offset + i]);
+            const float square = xs[i] * xs[i];
+            sum += square;
+        }
+        sum = simd_sum(sum);
+        float factor;
+        if (value) {
+            factor = metal::precise::rsqrt(sum / 128.0f + params[2]);
+        } else {
+            float ratio = params[0] / (metal::precise::sqrt(sum) + 1e-6f);
+            // mx.minimum propagates a NaN norm to the entire head.
+            factor = ratio > 1.0f ? 1.0f : ratio;
+        }
+        for (uint i = 0; i < 4; ++i) output[base + i] = bfloat16_t(xs[i] * factor);
+        """,
+    )
+
+
+@lru_cache(maxsize=16)
+def _head_parameters(clip, rel_clip, eps):
+    return mx.array([clip, rel_clip, eps], dtype=mx.float32)
+
+
+def prepare_attention_heads(q, k, v, r, q_scale, r_scale, clip, rel_clip, eps):
+    """Return Q/K/R after clipping and V after RMSNorm, or None for the MLX path."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    batch, rows, heads, dim = q.shape
+    kv_heads = k.shape[2]
+    if (
+        batch != 1
+        or not 1 <= rows <= 8
+        or dim != 128
+        or k.shape != (batch, rows, kv_heads, dim)
+        or v.shape != k.shape
+        or r.shape != (batch, rows, heads, 16)
+        or q_scale.shape != (heads, dim)
+        or r_scale.shape != (heads, 16)
+        or any(a.dtype != mx.bfloat16 for a in (q, k, v, r, q_scale, r_scale))
+    ):
+        return None
+    return _prepare_attention_heads_kernel()(
+        inputs=[q, k, v, r, q_scale, r_scale, _head_parameters(clip, rel_clip, eps)],
+        grid=(32, 2 * (heads + kv_heads), rows),
+        threadgroup=(32, 1, 1),
+        output_shapes=[q.shape, k.shape, v.shape, r.shape],
+        output_dtypes=[mx.bfloat16] * 4,
+    )

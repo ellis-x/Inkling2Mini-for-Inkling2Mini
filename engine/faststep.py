@@ -240,7 +240,7 @@ def _extract_flat_state(text_model, caches, capacity, window):
     return kv_flat, conv_flat, off_flat, idx_flat, sliding_idx
 
 
-def _build_step(model, capacity, window):
+def _build_step(model, capacity, window, ring_full):
     text_model = model.model.language_model
     visits = text_model.layer_visits
     n_visits = len(visits)
@@ -253,6 +253,16 @@ def _build_step(model, capacity, window):
     lm_head = model.lm_head
 
     def step_fn(token, kv_flat, conv_flat, off_flat, idx_flat):
+        # Sliding-layer distance: distance[j] = win - 1 - ((j - post) % win),
+        # post = the write cursor after this step's write. All sliding caches
+        # share one window size and cursor (same prompt, same window), so one
+        # computation serves all of them.
+        distance = None
+        if sliding_idx:
+            win = plans[sliding_idx[0]][3]
+            first_idx = idx_flat[sliding_ids[sliding_idx[0]]]
+            post = mx.where(first_idx >= win, mx.zeros_like(first_idx), first_idx) + 1
+            distance = win - 1 - ((mx.arange(win) - post) % win)
         caches = []
         for i in range(n_visits):
             kind, heads, dim, size = plans[i]
@@ -263,12 +273,17 @@ def _build_step(model, capacity, window):
                     kv_flat[2 * i], kv_flat[2 * i + 1],
                     off, idx_flat[sliding_ids[i]],
                 )
+                shim._flat_kv = True
+                shim._shared_distance = distance
+                shim._ring_full = ring_full
             else:
                 shim = _GlobalKVShim(
                     capacity, heads, dim,
                     kv_flat[2 * i], kv_flat[2 * i + 1],
                     off, off,
                 )
+                shim._flat_kv = True
+                shim._flat_layout = True
             conv = _FlatConvShim([conv_flat[4 * i + j] for j in range(4)])
             caches.append(CacheList(shim, conv))
 
@@ -307,12 +322,12 @@ def _build_step(model, capacity, window):
     return compiled, meta
 
 
-def _get_compiled(model, capacity, window):
-    key = (id(model), int(capacity), int(window))
+def _get_compiled(model, capacity, window, ring_full):
+    key = (id(model), int(capacity), int(window), bool(ring_full))
     hit = _SRC_CACHE.get(key)
     if hit is not None:
         return hit
-    compiled, meta = _build_step(model, capacity, window)
+    compiled, meta = _build_step(model, capacity, window, ring_full)
     _SRC_CACHE[key] = (compiled, meta)
     return compiled, meta
 
@@ -324,7 +339,8 @@ class FlatSession:
         text_model = model.model.language_model
         self.capacity = int(capacity)
         self.window = int(window)
-        self.compiled, self.meta = _get_compiled(model, capacity, window)
+        ring_full = self._ring_full(text_model, caches, window)
+        self.compiled, self.meta = _get_compiled(model, capacity, window, ring_full)
         kv_flat, conv_flat, off_flat, idx_flat, sliding_idx = _extract_flat_state(
             text_model, caches, capacity, window
         )
@@ -335,6 +351,19 @@ class FlatSession:
         self.sliding_idx = sliding_idx
         self.n_sliding = len(sliding_idx)
         self.max_offset = max(int(o[0]) for o in off_flat) if off_flat else 0
+
+    @staticmethod
+    def _ring_full(text_model, caches, window):
+        # Sliding rings hold at most `window` tokens; the mask-free fused
+        # sliding path is only valid once the ring is full.
+        from mlx_lm.models.inkling2.layers import SlidingDecoderLayer
+        for visit, layer in enumerate(text_model.layer_visits):
+            if isinstance(layer, SlidingDecoderLayer):
+                src = caches[visit][0].keys
+                if src is None:
+                    return False
+                return src.shape[2] >= window
+        return False
 
     def step_next(self, token_idx):
         next_token, kv_new, conv_new, off_new, idx_new = self.compiled(
