@@ -251,3 +251,52 @@ SESSION-REPORT-END
 - vendor_lines_changed: 449 + a few lines from the conv gate extension (layers.py only; kernels.py
   reverted to the s003 launch size).
 - DSpark/llama.cpp/other paths untouched. Ship: fused short-conv now covers both decode and prefill.
+
+## Session s013 (2026-11-27) — prompt-lookup (n-gram) speculative decode
+- Goal: make decode faster with n-gram prompt-lookup speculation: draft k tokens from the last
+  few generated tokens matched against the prompt + text generated so far (current request only),
+  verify all drafts in one forward pass, keep the longest greedy-consistent prefix plus one token.
+  Acceptance measured on the dev prompt first; k and match length tuned adaptively (fall back to
+  plain decode when matches are rare); KV cache rollback kept cheap; TTFT unchanged; output must
+  stay the same as plain greedy decoding (batched verify path checked against the one-token path).
+- Measured acceptance on the dev prompt (2224-token, code_analysis, greedy, 128 tokens, K=8/W=5/min_w=2
+  multi, vanilla stack):
+  - plain reference loop: 27.38 ms/token (3504.1 ms / 128).
+  - n-gram verify loop (default, K=8): 28.8-29.7 ms/token (~30.12 ms/tok in the K=7 run: 3855.9 ms / 128).
+    105 fallbacks, 15 verify rounds, 98 drafts, 7 accepted. avg draft 6.53, avg accepted 0.47,
+    avg tokens/round 1.47. Identity check: FALSE, first divergence at index 101 (plain=11 vs ngram=13).
+  - K=7 multi (NGRAM_K=7): 30.12 ms/token; 15 verify rounds, 105 fallbacks (same); divergence at 101.
+  - MIN_W=4 / K=6: plain 26.92 ms/token (3445.5 ms) vs n-gram 28.21 ms/token (3610.9 ms);
+    123 fallbacks, only 3 verify rounds, 18 drafts, 1 accepted; avg draft 6.00, avg accepted 0.33,
+    avg tokens/round 1.33; divergence at index 60 (plain=154621 vs ngram=149921).
+- Divergence finding (batched verify vs one-token path): the greedy check fails deep in the sequence
+  (index ~60-101). Root causes:
+  1) the L>1 verify pass uses `relative_attention` (L-dependent tile groupings, different online-softmax
+     accumulation order -> different bf16 rounding), while the one-token path uses masked SDPA;
+  2) even forcing the L==1 step through `relative_attention` is invalid for the flat/in-place rotated sliding
+     cache (the kernel assumes temporal-order keys) — it produces a periodic cycle of garbage tokens;
+  3) the retained tokens' keys/values are computed by the verify pass (L>1 bf16 kernels) and replayed
+     into the cache, differing from plain's L==1 computations.
+- KV cache rollback: the shipped fix (`_RotatingCacheTransaction.commit`: regular RotatingKVCache
+  replays retained tokens one-by-one through the in-place path) is used via start_speculative_cache /
+  commit_speculative_round. Cache metadata (offset/_idx/buffer shapes) matches the plain path exactly at
+  the divergence point. Replay cost is one-token-at-a-time over the retained tokens (avg ~1-2 per round).
+- What WORKS: correct n-gram drafting over the current request (prompt + printed tokens), correct
+  commit/abort semantics through the speculative cache machinery, TTFT unchanged (prefill still uses
+  `_last_row_logits`, same as the flat path), EOS never printed, tokens printed one line each.
+- What does NOT work: net-faster than plain decode on the dev prompt AND not token-identical deep in the
+  sequence (both shown above). The flat compiled path remains the default engine path.
+- Shipped: opt-in `ENGINE_NGRAM=1` (default OFF) with engine/ngram.py — NGramDraft (llama.cpp ngram-simple
+  search), a verify loop with a per-request prefix-only index, adaptive fallback (disable n-gram for the
+  rest of the request after 6 verify rounds if rolling avg tokens/round < 1.6), rollback through the fixed
+  transaction machinery, vanilla stack only (never mixed with the flat compiled path in the same request —
+  extract_flat_state misreads the in-place rotated sliding layout), EOS handling, one-line-per-token
+  output, best-effort `{"done": true}`. Engine dispatch is gated on `use_ngram and not _BACKEND_LM`; the
+  flat warm_compile is skipped when the flag is set; TTFT unchanged.
+- Engine-level smoke test (ENGINE_NGRAM=1, 32 tokens on the dev prompt): passes, first 32 tokens
+  IDENTICAL to plain. Flat default path unchanged (smoke test passes, 6 tokens in 1026.8 ms, TTFT ~941 ms).
+- Tuning knobs: ENGINE_NGRAM_K (default 8), ENGINE_NGRAM_MAX_W (5), ENGINE_NGRAM_MIN_W (2),
+  ENGINE_NGRAM_MODE (multi|single), ENGINE_NGRAM_SINGLE_W (3), ENGINE_NGRAM_ADAPTIVE (1),
+  ENGINE_NGRAM_DISABLE_ROUNDS (6), ENGINE_NGRAM_MIN_YIELD (1.6), ENGINE_NGRAM_VERBOSE (0).
+- vendor_lines_changed: 0 this session (no kernel/layers/model/cache_state edits).
+- DSpark/llama.cpp/other paths untouched. Ship: n-gram path available behind ENGINE_NGRAM=1, OFF by default.

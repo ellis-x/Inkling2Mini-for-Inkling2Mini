@@ -37,37 +37,53 @@ class _RotatingCacheTransaction:
 
     def commit(self, lengths, length):
         cache = self.cache
-        if all(value == length for value in lengths):
+        ragged = len(set(lengths)) > 1
+        if all(value == length for value in lengths) and not ragged and not isinstance(cache, RotatingKVCache):
+            # Nothing to roll back; the pre-pass class method is restored.
             if "update_and_fetch" in self.original:
                 cache.update_and_fetch = self.original["update_and_fetch"]
             else:
                 del cache.update_and_fetch
-        else:
-            from .cache_kernels import commit_rotating_prefix
+            self.updates.clear()
+            return
+        from .cache_kernels import commit_rotating_prefix
 
+        if isinstance(cache, BatchRotatingKVCache):
             if commit_rotating_prefix(
                 cache, self.original, self.updates, lengths, length
             ):
                 self.updates.clear()
                 return
-            updates = self.updates[:]
-            self.abort()
-            keep = max(lengths)
-            ragged = len(set(lengths)) > 1
-            if ragged:
-                cache.prepare(
-                    lengths=lengths,
-                    right_padding=[keep - value for value in lengths],
-                )
-            for keys, values in updates:
-                count = min(keep, keys.shape[2])
-                if count:
+        updates = self.updates[:]
+        self.abort()
+        keep = max(lengths)
+        if ragged:
+            cache.prepare(
+                lengths=lengths,
+                right_padding=[keep - value for value in lengths],
+            )
+        replay_in_place = type(cache) is RotatingKVCache
+        for keys, values in updates:
+            count = min(keep, keys.shape[2])
+            if count:
+                if replay_in_place:
+                    # Re-apply the retained prefix token by token so the
+                    # sliding cache ends in exactly the state the plain
+                    # in-place decode path produces (buffer slots, offset,
+                    # _idx). A single _update_concat call leaves the cache
+                    # oversized (``_idx == keys.shape[2]`` > max_size),
+                    # which corrupts the key positions of later steps.
+                    for t in range(count):
+                        cache.update_and_fetch(
+                            keys[..., t : t + 1, :], values[..., t : t + 1, :]
+                        )
+                else:
                     cache.update_and_fetch(keys[..., :count, :], values[..., :count, :])
-                    keep -= count
-                if not keep:
-                    break
-            if ragged:
-                cache.finalize()
+                keep -= count
+            if not keep:
+                break
+        if ragged:
+            cache.finalize()
         self.updates.clear()
 
 

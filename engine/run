@@ -44,6 +44,7 @@ def main():
     backend = os.environ.get("ENGINE_BACKEND", "mlx_lm")
     use_dspark = os.environ.get("ENGINE_DSPARK", "1") != "0"
     use_flat = os.environ.get("ENGINE_FLAT", "1") != "0"
+    use_ngram = os.environ.get("ENGINE_NGRAM", "0") != "0"
 
     if backend == "mlx_lm":
         from mlx_lm.utils import load_model
@@ -60,7 +61,7 @@ def main():
     target_layer_ids = None
 
     _flat_ok = False
-    if use_flat and not _BACKEND_LM:
+    if use_flat and not use_ngram and not _BACKEND_LM:
         try:
             from compiled_decode import warm_compile
             warm_compile(model)
@@ -68,6 +69,9 @@ def main():
             print("flat compiled decode path ready", file=sys.stderr, flush=True)
         except Exception as exc:
             print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
+
+    if use_ngram:
+        print("n-gram speculative decode enabled (vanilla stack)", file=sys.stderr, flush=True)
 
     print(json.dumps({"ready": True}), flush=True)
 
@@ -135,6 +139,27 @@ def main():
     def run_generate(prompt, max_new_tokens, eos):
         if facade is not None:
             return run_generate_dspark(prompt, max_new_tokens, eos)
+        if use_ngram and not _BACKEND_LM:
+            try:
+                from ngram import run_ngram_generate
+                return run_ngram_generate(
+                    model,
+                    prompt,
+                    max_new_tokens,
+                    eos,
+                    k=int(os.environ.get("ENGINE_NGRAM_K", "8")),
+                    max_w=int(os.environ.get("ENGINE_NGRAM_MAX_W", "5")),
+                    min_w=int(os.environ.get("ENGINE_NGRAM_MIN_W", "2")),
+                    mode=os.environ.get("ENGINE_NGRAM_MODE", "multi"),
+                    single_w=int(os.environ.get("ENGINE_NGRAM_SINGLE_W", "3")),
+                    adaptive=os.environ.get("ENGINE_NGRAM_ADAPTIVE", "1") != "0",
+                    disable_after_rounds=int(os.environ.get("ENGINE_NGRAM_DISABLE_ROUNDS", "6")),
+                    min_yield=float(os.environ.get("ENGINE_NGRAM_MIN_YIELD", "1.6")),
+                    verbose=os.environ.get("ENGINE_NGRAM_VERBOSE", "0") != "0",
+                )
+            except Exception as exc:
+                print(f"n-gram path failed (plain fallback): {exc}", file=sys.stderr, flush=True)
+                # fall through to the vanilla plain loop below
         cache = model.make_cache()
         tokens = mx.array(prompt, dtype=mx.int32)[None]
         if _BACKEND_LM:
