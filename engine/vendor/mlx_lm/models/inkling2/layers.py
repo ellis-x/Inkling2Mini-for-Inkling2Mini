@@ -611,6 +611,12 @@ class TopKRouter(nn.Module):
         return indices, weights * self.routed_scaling_factor
 
 
+@partial(mx.compile, shapeless=True)
+def _combine_experts(expert_states: mx.array, routing_weights: mx.array) -> mx.array:
+    out = expert_states.astype(mx.float32) * routing_weights[..., None]
+    return out.sum(axis=-2).astype(expert_states.dtype)
+
+
 class SparseMoeBlock(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -624,8 +630,11 @@ class SparseMoeBlock(nn.Module):
             hidden_states = sum_gradients(group)(hidden_states)
         selected_experts, routing_weights = self.gate(hidden_states)
         expert_states = self.experts(hidden_states, selected_experts)
-        expert_states = expert_states.astype(mx.float32) * routing_weights[..., None]
-        final_hidden_states = expert_states.sum(axis=-2)
+        if hidden_states.shape[1] > 1:
+            final_hidden_states = _combine_experts(expert_states, routing_weights)
+        else:
+            expert_states = expert_states.astype(mx.float32) * routing_weights[..., None]
+            final_hidden_states = expert_states.sum(axis=-2)
         if group is not None:
             final_hidden_states = mx.distributed.all_sum(
                 final_hidden_states, group=group
@@ -661,6 +670,25 @@ def _depth_attention(
     return weights.swapaxes(-1, -2) @ stacked_states
 
 
+@partial(mx.compile, shapeless=True)
+def _message_gate_fused(
+    hidden_states: mx.array,
+    message: mx.array,
+    down_weight: mx.array,
+    forget_weight: mx.array,
+    message_weight: mx.array,
+) -> mx.array:
+    states = mx.concatenate(
+        [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
+        axis=-1,
+    )
+    states = mx.matmul(states.astype(down_weight.dtype), down_weight.T)
+    states = states.astype(mx.float32)
+    forget_gate = mx.tanh(mx.matmul(states, forget_weight.T))
+    message_gate = mx.tanh(mx.matmul(states, message_weight.T))
+    return (1 - forget_gate) * hidden_states + message_gate * message
+
+
 class MessageGate(nn.Module):
     def __init__(self, dims: int, rank: int):
         super().__init__()
@@ -669,6 +697,15 @@ class MessageGate(nn.Module):
         self.message_gate_proj = nn.Linear(rank, dims, bias=False)
 
     def __call__(self, hidden_states: mx.array, message: mx.array) -> mx.array:
+        # Prefill-only fast path: L == 1 (decode) keeps the eager ops.
+        if hidden_states.shape[1] > 1:
+            return _message_gate_fused(
+                hidden_states,
+                message,
+                self.down_proj.weight,
+                self.forget_gate_proj.weight,
+                self.message_gate_proj.weight,
+            )
         states = mx.concatenate(
             [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
             axis=-1,

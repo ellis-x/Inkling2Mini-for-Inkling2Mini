@@ -306,3 +306,31 @@ SESSION-REPORT-END
   scales uint8) — a gate_up/down branch that only handles the (128, 2304, 288) shape
   crashes on layers 20-23 (verified: TypeError on NoneType global_scale).
 - Shipped state unchanged (custom kernel still reverted). Workspace clean.
+
+## Session s015 (2026-11-27) — prefill: targeted compile, no full-graph compile
+- Direction: make prefill faster on the M5 Neural Accelerators (~0.93s for 2224-token dev prompt),
+  without losing decode speed.
+- BaseLINE for this session (2026-11-27): full-prefill forward ~860-919 ms (steady, fresh caches,
+  dev prompt 2224 tok), flat decode ~22.2-22.8 ms/tok (1.18-1.20x vs vanilla), ROUGE-L 0.5469,
+  MMLU dev 0.73, argmax 200001, prefix 57/128, runs_identical=true.
+- Checked NAX dispatch for prefill: gather_qmm (experts) → NAX ✓ (bf16, transpose, K%64==0);
+  dense matmuls (projections) → NAX (steel); attention → NOT NAX (custom relative_attention kernel);
+  convs/depth_attention/message_gate → custom kernels / small fused ops.
+- Ablation (sync-based, ±10 ms): full 919 / no-experts 605 (experts ≈ 314 ms) / no-attn 706.6
+  (attn kernel ≈ 212 ms); conv ≈ 150 ms; message_gate ≈ 113 ms; depth_attn ≈ 69 ms;
+  message_input ≈ 12 ms; router ≈ 1.2 ms/visit; gather_sort ≈ 0.5 ms/visit.
+- Whole-prefill mx.compile (static shape, fresh caches inside the traced fn): WORKS, bit-identical
+  logits (max abs 0.0), argmax match — but NO speedup (869.6 vs 860.3 ms). Whole-graph compile does
+  not help prefill; launch overhead is not the bottleneck. (Shapeless compile fails: custom kernels
+  cannot infer output shapes.) Not shipped.
+- Fused NAX SDPA path for prefill attention (dense mask + sink column): REJECTED — 1367 ms full,
+  1042 ms sliding+global+only-global fused (vs 909 ms baseline); dense mask (B,Hq,L,S) is 238 MB
+  per visit. Single-visit numerics ≈ reference (max 0.0625, mean 5e-5) but no win.
+- Shipped: (1) MessageGate prefill-only shapeless compile (~20 ms); (2) expert-combine
+  (astype→mul→sum→astype) prefill-only shapeless compile (~10 ms). Both gated on L>1 (decode path
+  byte-identical). Numerics unchanged for the eager ops they wrap.
+- Shipped effect (speed_probe, default env, 1 warmup + 3 timed): TTFT ~868-906 ms (was 884-916);
+  TPS ~45 (was 46.2; within run-to-run noise; flat decode unchanged); ROUGE-L 0.5469,
+  MMLU dev 0.73, prefix 57/128, runs_identical=true. bench_flat: flat 22.22-22.76 ms/tok (identical 128/128).
+- Failed/not pursued: whole-prefill compile (no win); fused NAX SDPA (slower); custom Metal conv/
+  depth kernels (tiny wins, s014-style graph-node tax risk); router fp32→bf16 (numerics risk for ~29 ms).
