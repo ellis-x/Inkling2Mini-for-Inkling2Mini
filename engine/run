@@ -39,13 +39,19 @@ def main():
     model, _config = load_model(Path(model_path))
     model.eval()
 
-    _attn_quant = os.environ.get("ENGINE_ATTN_QUANT", "0") != "0"
+    # 8-bit attention quantization, restricted to the last six physical layers
+    # (18-23): the measured least-drift 8-bit config (see NOTES.md). The full
+    # 168-projection config (s023) fails the fidelity gate and stays opt-in.
+    # Override with ENGINE_ATTN_QUANT=0 (off), ENGINE_ATTN_LAYERS (e.g. "0-23").
+    _attn_quant = os.environ.get("ENGINE_ATTN_QUANT", "1") != "0"
     if _attn_quant:
+        if "ENGINE_ATTN_LAYERS" not in os.environ:
+            os.environ["ENGINE_ATTN_LAYERS"] = "18-23"
         bits = int(os.environ.get("ENGINE_ATTN_BITS", "8"))
         group = int(os.environ.get("ENGINE_ATTN_GROUP", "64"))
         from quant_attn import quantize_attention
         n_q = quantize_attention(model, bits=bits, group_size=group)
-        print(f"  attn-quant: quantized {n_q} attention projections ({bits}-bit, group {group})", file=sys.stderr, flush=True)
+        print(f"  attn-quant: quantized {n_q} attention projections ({bits}-bit, group {group}, layers {os.environ.get('ENGINE_ATTN_LAYERS', 'all')})", file=sys.stderr, flush=True)
 
     _flat_ok = os.environ.get("ENGINE_FLAT", "1") != "0"
 

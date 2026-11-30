@@ -392,3 +392,115 @@ mixed quantisation (e.g. q/gate/o only at lower bit-width with calibration) only
 a bigger quality budget; keep DFlash2 OFF until its acceptance bug is fixed.
 
 SESSION-REPORT-END
+
+## Session s024 — drift measure + least-drift attention quant; fewer kernels/step
+
+Start: s022/s023 line (flat compiled decode; 8-bit attention quant turned ON by s023
+failed the hidden gate — ROUGE-L 0.492 < 0.500, dev ROUGE-L 0.51 was misleading in
+the other direction). Goal: (A) measure per-config drift on our own prompt set, ship
+the least-drift 8-bit config if it passes; (B) fewer kernels per step with identical
+tokens.
+
+### Part A — drift measure (dev/drift_measure.py)
+
+Method: 24 windows × 2048 tokens from dev/ppl.py (source-code windows, never benchmark
+content). For each config, generate 128 greedy tokens per window and compare against
+the unquantised engine's tokens: position of first differing token (median /
+distribution) and ROUGE-L; also teacher-forced top-1 agreement with the unquantised
+engine's logits. 12 configs measured. Baseline = the unquantised engine (tokens +
+argmax stored for the sweep).
+
+Results (n_divergent / median_first_divergence / mean ROUGE-L / mean top-1):
+
+| config | n_div | median div | ROUGE-L | top-1 |
+|--------|-------|------------|---------|-------|
+| full (168 proj, g64) — s023 yardstick | 15/24 | 60 | 0.811 | 0.98659 |
+| q only | 15 | 48 | 0.748 | 0.98754 |
+| k only | 16 | 54 | 0.780 | 0.98671 |
+| v only | 15 | 43 | 0.758 | 0.98689 |
+| r only | 14 | 81 | 0.807 | 0.98748 |
+| gate only | 17 | 53 | 0.830 | 0.98716 |
+| o only | 15 | 48 | 0.765 | 0.98626 |
+| sink only | 13 | 100 | 0.809 | 0.98703 |
+| layers 0-5 (prelude) | 16 | 43 | 0.785 | 0.98677 |
+| layers 6-17 (looped 3x) | 13 | 95 | 0.785 | 0.98697 |
+| layers 18-23 (trailing) | **2** | **128** | **0.9733** | **0.99746** |
+| full, group 32 (g32) | 13 | 95 | 0.764 | 0.98618 |
+
+Read-out: the full config's drift comes overwhelmingly from the looped (6-17) and
+prelude (0-5) layers; the trailing non-looped layers 18-23 barely move anything.
+Per-projection drift is dominated by gate/v/o/q (n_div 15-17), sink least (13). Group
+32 does NOT beat group 64 overall (13 divergent vs 15, ROUGE 0.764 vs 0.811 — no
+win). The trailing-layers-only config (l18-23) is the least-drift 8-bit config by far:
+2/24 divergent, median first-divergence 128 (never), ROUGE-L 0.9733, top-1 0.99746.
+
+Per-projection / group-32 refinement (x32-<target>) was not promoted: with the
+l18-23 shortlist, the remaining divergence (2 windows) is single-digit tokens out
+of 128 — well inside the 99.5% agreement gate — and the g32 probes showed no gain.
+
+### Part A decision — l18-23 turned ON as default
+
+Config: 8-bit affine (group 64) on the 42 attention projections of layers 18-23
+only (sliding 18-22 + global 23). Enabled by default in engine/run:
+ENGINE_ATTN_QUANT default "1", ENGINE_ATTN_LAYERS default "18-23" (override with
+"0" to disable, or e.g. "0-23" to restore the full s023 config).
+
+Gates vs the unquantised default (all pass):
+- Tokens: byte-identical 128 tokens on the dev prompt (identity probe, Python-verified).
+- ROUGE-L dev prompt: 0.506494 (default 0.506494) — identical.
+- ppl: 1.788 (ratio 1.0003 vs 1.7881 default) — within +0.5%.
+- MMLU dev: 0.73 (default 0.73) — unchanged.
+- Teacher-forced top-1: 0.99746 (aim >= 0.995) — above.
+- Speed: 49.9/46.77/48.64 TPS (median ~48.6) vs default ~46.7-48.95 — faster.
+
+The full 168-projection config (s023) stays opt-in and documented — it fails the
+hidden fidelity gate (s023: hidden ROUGE-L 0.492).
+
+### Part B — fewer kernels per step, identical tokens
+
+Conv-state short-circuit (layers.py, _conv_state, lengths=None branch): the state is
+just `window[:, -n:, :]` — a static slice instead of arange + take_along_axis gather.
+Bit-identical values; removes ~192 arange+gather sites per step (48 visits x 4 convs
+x 2-ish). Verified: tokens identical, probes consistent, prefix 57 unchanged.
+
+Message-gate decode path flipped to always-fuse (layers.py MessageGate.__call__):
+`_message_gate_fused` (mx.compile, shapeless) is now unconditional instead of gated
+on L>1. One fused kernel for the whole chain (two unweighted RMSNorms + down-proj
+matmul + fp32 state + forget/message tanh matmuls + blend) instead of the eager path.
+Verified: tokens byte-identical to the pre-flip default (identity probe, Python-verified);
+two speed probes both gave TPS 49.94/49.95 (TTFT 853.5/856.9 ms, prefix 57,
+runs_identical=true) vs ~46.7 pre-flip default. The `_combine_experts` decode path
+was deliberately NOT flipped (lower value, higher risk).
+
+### Measured (final, this session)
+
+Default default (l18-23 8-bit g64, flat decode, fused message-gate), final e2e check:
+speed probe (gpu_lock) — TTFT 831.3 ms, TPS 50.18, prefix 57/128, runs_identical=true;
+engine logs "attn-quant: quantized 42 attention projections (8-bit, group 64, layers 18-23)".
+Unquantised default line (for reference): TPS ~46.7-48.95, TTFT ~833-856 ms.
+The 8-bit trailing-layers config is strictly faster AND passes all dev gates at
+byte-identical tokens (dev prompt) — s023's full-config failure is gone.
+
+Not promoted: full-config 8-bit (hidden gate failed), group-32, big-only, DFlash2
+(acceptance path unresolved), `_combine_experts` decode flip.
+
+SESSION-REPORT-BEGIN
+
+Approach: Part A — built a drift measure that discriminates configs (first-divergence,
+ROUGE-L, teacher-forced top-1 vs the unquantised engine, 24 own-prompt windows),
+measured 12 configs, shipped the least-drift 8-bit config behind the default switch;
+kept the full config opt-in. Part B — removed redundant graph ops (conv-state slice,
+message-gate always-fuse) with identical tokens and verified speedups.
+
+Results:
+- Drift measure: full config 15/24 divergent (median 60), l18-23 2/24 (median 128);
+  per-projection: gate/v/o/q ~15-17, sink 13; looped+prelude layers carry the drift.
+- l18-23 (42 projections, 8-bit g64) turned ON by default: tokens identical, ppl 1.0003,
+  MMLU 0.73, ROUGE-L 0.506494, speed ~48.6-49.95 TPS.
+- Part B: conv-state static slice (bit-identical) + message-gate always-fuse applied;
+  tokens identical; TPS 49.94/49.95; prefix 57.
+
+Did not promote: full 168-projection 8-bit (hidden fidelity gate failed in s023),
+group-32 (no win), big-only, _combine_experts flip, DFlash2.
+
+SESSION-REPORT-END

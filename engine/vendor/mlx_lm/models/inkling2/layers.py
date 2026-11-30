@@ -174,10 +174,11 @@ def _conv_input(
 
 def _conv_state(window: mx.array, lengths: mx.array | None, n: int) -> mx.array:
     if lengths is None:
-        pos = mx.arange(window.shape[1] - n, window.shape[1])[None, :, None]
-    else:
-        ends = mx.clip(lengths, 0, window.shape[1] - n)
-        pos = (ends[:, None] + mx.arange(n))[..., None]
+        # The state is just the last n positions — a static slice instead of
+        # an arange + take_along_axis gather (bit-identical values).
+        return window[:, -n:, :]
+    ends = mx.clip(lengths, 0, window.shape[1] - n)
+    pos = (ends[:, None] + mx.arange(n))[..., None]
     # A gather copies, so the state does not keep the input in memory.
     return mx.take_along_axis(window, pos, axis=1)
 
@@ -705,23 +706,13 @@ class MessageGate(nn.Module):
         self.message_gate_proj = nn.Linear(rank, dims, bias=False)
 
     def __call__(self, hidden_states: mx.array, message: mx.array) -> mx.array:
-        if hidden_states.shape[1] > 1:
-            return _message_gate_fused(
-                hidden_states,
-                message,
-                self.down_proj.weight,
-                self.forget_gate_proj.weight,
-                self.message_gate_proj.weight,
-            )
-        states = mx.concatenate(
-            [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
-            axis=-1,
+        return _message_gate_fused(
+            hidden_states,
+            message,
+            self.down_proj.weight,
+            self.forget_gate_proj.weight,
+            self.message_gate_proj.weight,
         )
-        states = self.down_proj(states.astype(self.down_proj.weight.dtype))
-        states = states.astype(mx.float32)
-        forget_gate = mx.tanh(self.forget_gate_proj(states))
-        message_gate = mx.tanh(self.message_gate_proj(states))
-        return (1 - forget_gate) * hidden_states + message_gate * message
 
 
 class MessageInput(nn.Module):
