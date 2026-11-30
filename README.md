@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s000
+# Inkling 2 Mini for Inkling 2 Mini · s012
 
-This branch is version **s000** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s012** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** The stub: an empty engine skeleton, the contract and the dev tools
-- **Started from:** — (the stub)
-- **Score vs llama.cpp:** —
+- **What this session did:** Start over from the stub
+- **Started from:** s000 (branch `s000`)
+- **Score vs llama.cpp:** 1.236×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 

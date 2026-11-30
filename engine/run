@@ -1,13 +1,151 @@
 #!/Users/Shared/inkling2/py/bin/python
-"""Placeholder engine: speaks the protocol but generates nothing. Replace it with a real engine."""
-import json, sys
+"""Inkling-2-Mini engine: vendored mlx_lm (native Inkling 2), JSONL protocol.
 
-print(json.dumps({"ready": True}), flush=True)
-for line in sys.stdin:
-    req = json.loads(line)
-    if req["op"] == "generate":
+Speaks the hidden eval's JSONL protocol over stdin/stdout:
+  generate        -> {"t": <id>} per token, then {"done": true}
+  choice_logprobs -> {"lp": [float...]}
+  logprobs        -> {"lp": [float...]}
+
+Greedy decoding, no KV/state reuse across requests (fresh cache per request).
+"""
+import json, sys, os
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "vendor"))
+sys.path.insert(0, str(HERE))
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+
+import mlx.core as mx
+
+
+def main():
+    args = sys.argv[1:]
+    model_path = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--model" and i + 1 < len(args):
+            model_path = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    if model_path is None:
+        model_path = os.environ.get("ENGINE_MODEL")
+    assert model_path, "--model required"
+
+    from mlx_lm.utils import load_model
+    model, _config = load_model(Path(model_path))
+    model.eval()
+
+    _flat_ok = os.environ.get("ENGINE_FLAT", "1") != "0"
+
+    print(json.dumps({"ready": True}), flush=True)
+
+    def last_row_logits(tokens, cache):
+        hidden = model.model.language_model(tokens, cache=cache)
+        last = hidden[:, -1:, :]
+        logits = model.lm_head(last)
+        text = model.args.text
+        softcap = text.final_logit_softcapping
+        logits = logits.astype(mx.float32)
+        logits = mx.tanh(logits / softcap) * softcap
+        return logits[..., : text.unpadded_vocab_size]
+
+    def run_generate(prompt, max_new_tokens, eos):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        logits = last_row_logits(tokens, cache)
+        mx.eval(logits)
+        next_token = int(mx.argmax(logits[0, -1]).item())
+        emitted = 0
+        flat = None
+        while emitted < max_new_tokens:
+            if next_token == eos:
+                break
+            print('{"t": ' + str(next_token) + '}', flush=True)
+            emitted += 1
+            if emitted >= max_new_tokens:
+                break
+            # Construct the flat session only after the first token is emitted,
+            # so its extraction cost doesn't inflate TTFT.
+            if flat is None and _flat_ok:
+                try:
+                    from faststep import FlatSession, _default_capacity
+                    capacity = _default_capacity(len(prompt), max_new_tokens)
+                    if capacity is None:
+                        raise RuntimeError("prompt too long for flat decode")
+                    session = FlatSession(model, cache, capacity=capacity, window=1024)
+                    if session.can_handle(max_new_tokens - emitted):
+                        flat = session
+                    else:
+                        print("flat path: prompt+max_new exceeds capacity; plain fallback",
+                              file=sys.stderr, flush=True)
+                except Exception as exc:
+                    print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
+                    flat = None
+            if flat is not None:
+                nxt_token = flat.step_next(mx.array([next_token], dtype=mx.int32))
+            else:
+                cur = mx.array([next_token], dtype=mx.int32)[None]
+                logits = last_row_logits(cur, cache)
+                mx.eval(logits)
+                nxt_token = int(mx.argmax(logits[0, -1]).item())
+            next_token = nxt_token
         print(json.dumps({"done": True}), flush=True)
-    elif req["op"] == "choice_logprobs":
-        print(json.dumps({"lp": [0.0] * len(req["candidates"])}), flush=True)
-    elif req["op"] == "logprobs":
-        print(json.dumps({"lp": [0.0] * (len(req["tokens"]) - req["from"])}), flush=True)
+
+    def run_choice_logprobs(prompt, candidates):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        logits = last_row_logits(tokens, cache)
+        mx.eval(logits)
+        lp = logits[0, -1].astype(mx.float32)
+        lse = mx.logsumexp(lp)
+        lps = lp[mx.array(candidates)] - lse
+        mx.eval(lps)
+        vals = [float(x) for x in lps.tolist()]
+        print(json.dumps({"lp": vals}), flush=True)
+
+    def run_logprobs(prompt, start):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        hidden = model.model.language_model(tokens, cache=cache)
+        logits = model.lm_head(hidden)
+        text = model.args.text
+        softcap = text.final_logit_softcapping
+        logits = logits.astype(mx.float32)
+        logits = mx.tanh(logits / softcap) * softcap
+        logits = logits[..., : text.unpadded_vocab_size]
+        mx.eval(logits)
+        ids = tokens[0]
+        lp_all = logits[0].astype(mx.float32)
+        lse = mx.logsumexp(lp_all, axis=-1)
+        out2 = []
+        for i in range(start, len(prompt)):
+            pos = i - 1
+            if pos < 0:
+                continue
+            lp = lp_all[pos, int(ids[i].item())] - lse[pos]
+            out2.append(float(lp.item()))
+        print(json.dumps({"lp": out2}), flush=True)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        op = req["op"]
+        try:
+            if op == "generate":
+                run_generate(req["tokens"], req.get("max_new_tokens", 128), req.get("eos", 200006))
+            elif op == "choice_logprobs":
+                run_choice_logprobs(req["tokens"], req["candidates"])
+            elif op == "logprobs":
+                run_logprobs(req["tokens"], req["from"])
+        except Exception as e:
+            print(json.dumps({"done": True, "error": str(e)}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
