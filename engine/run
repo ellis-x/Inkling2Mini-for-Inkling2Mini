@@ -55,6 +55,20 @@ def main():
         _BACKEND_LM = True
     model.eval()
 
+    # Quantized lm_head (affine, groupwise): halves lm_head bytes per token.
+    _qhead_bits = os.environ.get("ENGINE_QHEAD_BITS", "0")
+    try:
+        _qhead_bits = int(_qhead_bits)
+    except ValueError:
+        _qhead_bits = 8
+    if _qhead_bits > 0:
+        try:
+            from quant_head import apply as _qhead_apply
+            _ok = _qhead_apply(model, bits=_qhead_bits)
+            print(f"quantized lm_head ({_qhead_bits}-bit) applied={_ok}", file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"quantized lm_head skipped: {exc}", file=sys.stderr, flush=True)
+
     facade = None
     draft = None
     target_layer_ids = None

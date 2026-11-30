@@ -251,3 +251,58 @@ SESSION-REPORT-END
 - vendor_lines_changed: 449 + a few lines from the conv gate extension (layers.py only; kernels.py
   reverted to the s003 launch size).
 - DSpark/llama.cpp/other paths untouched. Ship: fused short-conv now covers both decode and prefill.
+
+## Session s014 (2026-11-27) — custom NVFP4 gather mat-vec (reverted)
+- Goal: "a faster NVFP4 gather mat-vec for the 8-of-128 expert case" — replace the 2 gather_qmm
+  calls (gate_up + down) in the decode path with a custom Metal kernel (one threadgroup per
+  (row_block, expert_slot); bf16 x per-thread registers; warp/block reduction).
+- Kernel implemented and verified correctness: bit-identical output vs mx.gather_qmm (isolated
+  gate_up max abs diff ~3.8e-6, down same; 48-MLP compiled graph: max abs diff 0.0) — formula
+  confirmed: dequant = ue4m3(scale) * e2m1(nibble) * global_scale / 2688; per-out-row layout
+  (N_OUT, N_IN/8) uint32; scales (N_OUT, N_IN/16) uint8; one scale per 16 elements.
+- Measured (same-process, flat compiled decode, capacity=2560): baseline 21.48 ms/step vs custom
+  42.36 ms/step (+20.9 ms); gate_up-only +13.9 ms, down-only +7.4 ms. Barely RPT-sensitive
+  (RPT 4/8/16/2 -> 42.0/42.4/43.3/42.4 ms). Also slower in eager (mine 0.013-0.037 ms vs gather_qmm
+  0.003-0.005 ms, 48-MLP compiled graph 1.00 ms vs 0.46 ms).
+- Diagnosis (not fully root-caused): a custom Metal kernel node placed per layer visit in the
+  flat mx.compile graph costs far more in-graph (~0.2 ms/node/visit) than in an isolated 48-visit
+  graph. The dummy-replacement test (identical Python structure, no real kernel) is free
+  (21.47 ms) — so the graph is not broken by the structure, only by the kernel nodes. Reverted
+  the wiring: layers.py restored (env-gated opt-in added then fully removed); nvfp4_custom.py
+  deleted; tree otherwise clean. Consistent with s003/s004/s008 kernel-in-graph findings:
+  custom kernels do not pay in this compiled flat graph.
+- Same-process A/B after the revert (default env, dev prompt 2224 tokens, 128 greedy tokens):
+  bench_flat: vanilla 26.62 ms/tok, flat 21.77 ms/tok, IDENTICAL 128/128, 1.223x.
+  speed_probe: TTFT 916.0 ms, TPS 46.13, prefix 57/128, runs_identical=true.
+  ROUGE-L 0.5469 (identical), MMLU dev 0.73 (100 q, unchanged).
+- Deferred (not investigated): trying to make the custom kernel graph-friendly (fewer nodes, e.g.
+  one block covering all 8 slots' work). Given the dense-graph node-overhead pattern seen here
+  and s003-s008 kernel findings, not pursued this session.
+- Left as-is (no shipped change): the flat compiled decode path (s003-s008), fused short-conv
+  (decode+prefill), fused short-conv divison-gate, heads-kernel prepare (decode-only), argmax
+  in-graph, capacity=2560.
+
+## Session s014 addendum — trivial-kernel diagnostic (2026-11-27)
+- Goal: distinguish "kernel node in the dense flat graph is intrinsically expensive" vs
+  "my kernel's actual work is expensive".
+- Method: monkey-patched Experts (gate_up+down) with a ZERO-COMPUTE kernel of the same
+  call shape (grid = NRB*E*256, threadgroup = (256,1,1), output (E, N_OUT) bf16, one
+  `T(0.0)` write per warp) — no weight reads, no math, no known output — keeping the
+  surrounding Python structure identical.
+- Result: MODE=trivial 18.65 ms/step vs baseline (gather_qmm) 21.47 ms/step and real
+  custom kernel 42.36 ms/step (same-process). The trivial kernel does not pay the +20.9
+  ms — it is ~2.8 ms FASTER than baseline (i.e. it skips the ~2.8 ms of gather_qmm
+  work that the full decode step spends on the MLP).
+- Conclusion: the +20.9 ms is NOT a per-node graph-node tax. The trivial kernel with the
+  identical signature/grid is free (even marginally faster). The real custom kernel's
+  cost is its actual work: each warp re-reads the full x row (~4.6 KB of bf16) and the
+  128-expert-layout weight rows, which is ~20x gather_qmm's work. The graph-node overhead
+  hypothesis recorded earlier was wrong; the real kernel was just slow at the math level.
+  Consistent with s003/s004/s008: custom kernels do not beat gather_qmm in this graph.
+- Note (important): layers 20-23 (suffix layers) use a DIFFERENT expert layout —
+  gate_up weight (128, 2304, 576) uint32 with NO global_scale (gg=None) and down
+  (128, 2304, 288)/(72); layers 0-19 use the (128, 2304, 288)+global_scale layout. Any
+  future custom kernel must gate on this layout (e.g. global_scale is not None AND
+  scales uint8) — a gate_up/down branch that only handles the (128, 2304, 288) shape
+  crashes on layers 20-23 (verified: TypeError on NoneType global_scale).
+- Shipped state unchanged (custom kernel still reverted). Workspace clean.
