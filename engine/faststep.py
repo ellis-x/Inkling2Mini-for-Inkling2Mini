@@ -293,7 +293,7 @@ def _build_step(model, capacity, window, ring_full):
         logits = logits.astype(mx.float32)
         logits = mx.tanh(logits / softcap) * softcap
         logits = logits[..., :unpadded]
-        next_token = mx.argmax(logits[0, -1], axis=-1)
+        next_token = mx.argmax(logits[0, -1], axis=-1).astype(mx.int32)
 
         new_kv = []
         new_conv = []
@@ -366,6 +366,16 @@ class FlatSession:
         return False
 
     def step_next(self, token_idx):
+        next_token = self.step_next_lazy(token_idx)
+        return int(next_token.item())
+
+    def step_next_lazy(self, token_idx):
+        """Build and enqueue one decode step without waiting for the token.
+
+        Returns the lazy (int32, shape (1,)) next_token; the state arrays are
+        rebound to the lazy arrays produced by the compiled graph, exactly as
+        the sync path does, so the caller can chain the next step off them.
+        """
         next_token, kv_new, conv_new, off_new, idx_new = self.compiled(
             token_idx, self.kv_flat, self.conv_flat, self.off_flat, self.idx_flat
         )
@@ -373,7 +383,8 @@ class FlatSession:
         self.conv_flat = conv_new
         self.off_flat = off_new
         self.idx_flat = idx_new
-        return int(next_token.item())
+        mx.async_eval(next_token)
+        return next_token
 
     def can_handle(self, max_new_tokens):
         return self.max_offset + max_new_tokens <= self.capacity

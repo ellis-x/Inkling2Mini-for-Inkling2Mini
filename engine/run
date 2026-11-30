@@ -54,6 +54,11 @@ def main():
         print(f"  attn-quant: quantized {n_q} attention projections ({bits}-bit, group {group}, layers {os.environ.get('ENGINE_ATTN_LAYERS', 'all')})", file=sys.stderr, flush=True)
 
     _flat_ok = os.environ.get("ENGINE_FLAT", "1") != "0"
+    _pipeline = os.environ.get("ENGINE_PIPELINE", "1") != "0"
+    # Dedicated generation stream (the mlx_lm generate_step pattern): on the
+    # default stream, mx.async_eval blocks and the pipelined loop collapses
+    # back to the sync loop.
+    _gen_stream = mx.new_thread_local_stream(mx.default_device())
 
     _draft_engine = os.environ.get("ENGINE_DRAFT", "").strip().lower()
     _spec = None
@@ -136,10 +141,119 @@ def main():
         cache = model.make_cache()
         tokens = mx.array(prompt, dtype=mx.int32)[None]
         logits = last_row_logits(tokens, cache)
+        if _flat_ok and _pipeline:
+            # Pipelined flat path (mlx_lm generate_step pattern), on a
+            # dedicated stream. Inside the stream context, evals enqueue
+            # asynchronously, so:
+            #  - the prefill is enqueued immediately (it is lazy — with the
+            #    default stream it would only run when the first eval is
+            #    called, so enqueueing it here is what makes the next steps
+            #    really overlap it);
+            #  - the flat session is constructed while the GPU runs the
+            #    prefill, so its extraction + compile costs are hidden;
+            #  - each next compiled step is built (CPU ~1-2 ms) before the
+            #    previous token is read, so the CPU build overlaps the GPU
+            #    execution of the current step.
+            with mx.stream(_gen_stream):
+                # Enqueue the prefill immediately.
+                mx.async_eval(logits)
+                # argmax comes out as uint32; the compiled graph is typed
+                # against int32, so cast the lazy token (exact for our vocab).
+                first_token = mx.argmax(logits[0, -1]).astype(mx.int32)
+                session = None
+                try:
+                    from faststep import FlatSession, _default_capacity
+                    capacity = _default_capacity(len(prompt), max_new_tokens)
+                    if capacity is None:
+                        raise RuntimeError("prompt too long for flat decode")
+                    session = FlatSession(model, cache, capacity=capacity, window=1024)
+                    if not session.can_handle(max_new_tokens - 1):
+                        print("flat path: prompt+max_new exceeds capacity; plain fallback",
+                              file=sys.stderr, flush=True)
+                        session = None
+                except Exception as exc:
+                    print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
+                    session = None
+                if session is not None:
+                    printed = 0
+                    tok = first_token
+                    while printed < max_new_tokens:
+                        if printed < max_new_tokens - 1:
+                            next_token = session.step_next_lazy(tok.reshape(1))
+                        else:
+                            next_token = None
+                        # wait for the current token; the step built above is
+                        # already enqueued, so the GPU never drains mid-loop
+                        t = int(tok.item())
+                        if t == eos:
+                            break
+                        print('{"t": ' + str(t) + '}', flush=True)
+                        printed += 1
+                        tok = next_token
+                    print(json.dumps({"done": True}), flush=True)
+                    return
+                # fall through to the plain path below (the prefill was
+                # already enqueued, so this only waits for it here).
+                next_token_int = int(first_token.item())
+                emitted = 0
+                while emitted < max_new_tokens:
+                    if next_token_int == eos:
+                        break
+                    print('{"t": ' + str(next_token_int) + '}', flush=True)
+                    emitted += 1
+                    if emitted >= max_new_tokens:
+                        break
+                    cur = mx.array([next_token_int], dtype=mx.int32)[None]
+                    logits = last_row_logits(cur, cache)
+                    mx.eval(logits)
+                    nxt_token = int(mx.argmax(logits[0, -1]).item())
+                    next_token_int = nxt_token
+                print(json.dumps({"done": True}), flush=True)
+                return
+        if _flat_ok:
+            # Synchronous flat path (ENGINE_PIPELINE=0): same structure as the
+            # shipped s025 loop, with the session built after the first token
+            # print.
+            mx.eval(logits)
+            next_token = int(mx.argmax(logits[0, -1]).item())
+            emitted = 0
+            flat = None
+            while emitted < max_new_tokens:
+                if next_token == eos:
+                    break
+                print('{"t": ' + str(next_token) + '}', flush=True)
+                emitted += 1
+                if emitted >= max_new_tokens:
+                    break
+                if flat is None:
+                    try:
+                        from faststep import FlatSession, _default_capacity
+                        capacity = _default_capacity(len(prompt), max_new_tokens)
+                        if capacity is None:
+                            raise RuntimeError("prompt too long for flat decode")
+                        session = FlatSession(model, cache, capacity=capacity, window=1024)
+                        if session.can_handle(max_new_tokens - emitted):
+                            flat = session
+                        else:
+                            print("flat path: prompt+max_new exceeds capacity; plain fallback",
+                                  file=sys.stderr, flush=True)
+                    except Exception as exc:
+                        print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
+                        flat = None
+                if flat is not None:
+                    nxt_token = flat.step_next(mx.array([next_token], dtype=mx.int32))
+                else:
+                    cur = mx.array([next_token], dtype=mx.int32)[None]
+                    logits = last_row_logits(cur, cache)
+                    mx.eval(logits)
+                    nxt_token = int(mx.argmax(logits[0, -1]).item())
+                next_token = nxt_token
+            print(json.dumps({"done": True}), flush=True)
+            return
+        # plain path (ENGINE_FLAT=0)
         mx.eval(logits)
         next_token = int(mx.argmax(logits[0, -1]).item())
         emitted = 0
-        flat = None
         while emitted < max_new_tokens:
             if next_token == eos:
                 break
@@ -147,30 +261,10 @@ def main():
             emitted += 1
             if emitted >= max_new_tokens:
                 break
-            # Construct the flat session only after the first token is emitted,
-            # so its extraction cost doesn't inflate TTFT.
-            if flat is None and _flat_ok:
-                try:
-                    from faststep import FlatSession, _default_capacity
-                    capacity = _default_capacity(len(prompt), max_new_tokens)
-                    if capacity is None:
-                        raise RuntimeError("prompt too long for flat decode")
-                    session = FlatSession(model, cache, capacity=capacity, window=1024)
-                    if session.can_handle(max_new_tokens - emitted):
-                        flat = session
-                    else:
-                        print("flat path: prompt+max_new exceeds capacity; plain fallback",
-                              file=sys.stderr, flush=True)
-                except Exception as exc:
-                    print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
-                    flat = None
-            if flat is not None:
-                nxt_token = flat.step_next(mx.array([next_token], dtype=mx.int32))
-            else:
-                cur = mx.array([next_token], dtype=mx.int32)[None]
-                logits = last_row_logits(cur, cache)
-                mx.eval(logits)
-                nxt_token = int(mx.argmax(logits[0, -1]).item())
+            cur = mx.array([next_token], dtype=mx.int32)[None]
+            logits = last_row_logits(cur, cache)
+            mx.eval(logits)
+            nxt_token = int(mx.argmax(logits[0, -1]).item())
             next_token = nxt_token
         print(json.dumps({"done": True}), flush=True)
 

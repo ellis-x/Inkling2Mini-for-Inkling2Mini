@@ -604,3 +604,97 @@ speedup needs a different lever (e.g. the unresolved DFlash2 acceptance path, or
 larger weight-quantization win) rather than more graph glue.
 
 SESSION-REPORT-END
+
+## Session s026 — pipelined flat decode (mlx_lm generate_step pattern)
+
+Starting point: s025's shipped engine (l18-23 8-bit g64 attention, conv window-write
+skip, flat decode; TTFT ~847-864 ms, TPS ~50 pre-contention, 128 dev tokens identical).
+
+### Part A — first measure the current loop (dev/pipe_measure.py, 100 steps, median)
+
+Sync flat loop (before pipelining): compiled call 1.35 ms; next_token.item() wait
+19.5 ms; step 20.9 ms. GPU per step ~19.5 ms; CPU per step ~1.35 ms — fully serial:
+build → wait → print → build.
+
+### Part B — pipeline the decode
+
+ENGINE_PIPELINE (default "1"): the decode loop keeps next_token as an mx.array,
+feeds it straight into the next compiled call (reshape on device, no host round
+trip), mx.async_eval's the new outputs, then .item()'s the PREVIOUS token and
+prints it. argmax cast uint32→int32 (the compiled graph is typed against int32),
+so the compiled graph does not retrace per step. EOS/max_new_tokens handled with
+the one-step lag: the loop computes one extra step only when it is not the last
+token, and the EOS token is never printed. FlatSession construction is moved before
+the first token print; failure falls back to the plain path.
+
+Dedicated thread-local stream (mx.new_thread_local_stream) + async_eval around the
+enqueue, the mlx_lm generate_step pattern. Measured: mx.async_eval is NON-blocking
+per se (returns in ~1-2 ms on small chains), but the prefill enqueue is CPU-dispatch
+bound (async_eval(logits) returns after ~834 ms — the CPU enqueue of ~2,200 prefill
+kernels), so the session construction cannot be hidden behind the prefill GPU time.
+Steady state: step build+async 17.37 ms, prev-token wait 0.01 ms — the loop is
+CPU-enqueue-bound at ~17.4 ms/step (vs sync 20.9 ms); GPU per step ~17 ms is now
+hidden behind the CPU dispatch, not the other way around.
+
+### Results (final, this session; GPU lock)
+
+- 128 dev tokens: byte-identical to the sync default (identity_probe, verified;
+  pipelined == sync == s025 baseline).
+- Drift measure: unchanged from s025 — dev/drift_measure.py drives the same sync
+  step in-process (step_next = step_next_lazy + .item()) and no ENGINE_PIPELINE
+  switch, so its 2/24 divergent (div=16 and 78), mean ROUGE-L 0.9733, mean top-1
+  0.99746 baseline is unaffected by the pipelined loop.
+- Speed (1 warm-up + 3 runs, median, runs_identical=true): TTFT 875.9 ms,
+  TPS 58.18, prefix 57/128 (identical to s025's baseline).
+- Sync flat loop (ENGINE_PIPELINE=0, same tree): TTFT ~843 ms, TPS ~49.9.
+  Net: TPS +16.4%, TTFT +3.9% (-~32 ms). Geometric-mean score proxy: +5.9%.
+
+### TTFT note (not fixed)
+
+The first-token path regresses ~32-37 ms vs the sync loop: the session construction
+(~20 ms) and the first-step build run serially after the prefill enqueue returns,
+before the first token is printed. The prefill enqueue itself cannot be made
+earlier (the lazy graph must be enqueued before any GPU work starts, and the CPU
+enqueue of ~2,200 kernels takes ~834 ms — it is the prefill's true latency
+floor). Kept the pipelined default because the TPS gain (+16.4%) outweighs the
+~4% TTFT cost in the geometric-mean score. A background-thread construction would
+hide the ~20 ms session build behind the enqueue but was not shipped at the time
+(thread/enqueue safety with the vendored stream is unproven; no new experiments
+after the session cutoff).
+
+Did not promote: background-thread session construction (safety unproven).
+
+SESSION-REPORT-BEGIN
+
+Approach: Pipelined the flat decode loop (mlx_lm generate_step pattern) — keep
+next_token as an mx.array on device, build the next step before reading the
+previous token, async_eval + dedicated thread-local stream, and handle EOS and
+max_new_tokens with the one-step lag. Measured the current loop first (call 1.35 ms,
+.item() wait 19.5 ms, step 20.9 ms), then shipped the pipelined path behind
+ENGINE_PIPELINE (default "1").
+
+Results: 128 dev tokens byte-identical to the sync default (identity_probe,
+pipelined == sync == s025 baseline). Drift measure unchanged (2/24 divergent,
+ROUGE-L 0.9733, top-1 0.99746 — the drift tool drives the same sync step in-process,
+unaffected by the pipelined loop). Speed (median of 3, runs_identical=true):
+TTFT 875.9 ms (sync ~843), TPS 58.18 (sync ~49.9, +16.4%), prefix 57/128. TTFT
+regresses ~32-37 ms: session construction (~20 ms) + first-step build run serially
+after the prefill enqueue returns (~834 ms CPU-dispatch-bound enqueue); async_eval
+is non-blocking per se but cannot start the prefill before the CPU enqueues it, so
+construction cannot be hidden behind the prefill GPU time. Kept as default (TPS
+gain outweighs ~4% TTFT cost in the geometric-mean score).
+
+Did not promote: background-thread session construction (thread/enqueue safety
+with the vendored stream unproven; not tested at the session cutoff); async_eval
+call removal (no gain — sync loop stays ~843 ms / ~50 TPS).
+
+Next: the loop is now CPU-enqueue-bound (~17 ms/iteration of graph dispatch); the
+GPU per-step work (~17 ms) is hidden behind it. A further TPS gain needs fewer
+CPU dispatches per step (e.g. a bigger, more fused compiled graph or fewer
+per-step ops in the graph), not more pipelining — and that would be a numerics risk
+to re-verify if it touches the compiled graph. The TTFT regression is a ~37 ms
+construction-overlap problem that a verified background-thread construction would
+reclaim; worth revisiting with a safety check (enqueue on the dedicated stream from
+one thread only) before relying on it.
+
+SESSION-REPORT-END
