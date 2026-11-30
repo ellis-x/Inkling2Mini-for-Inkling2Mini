@@ -41,6 +41,22 @@ def main():
 
     _flat_ok = os.environ.get("ENGINE_FLAT", "1") != "0"
 
+    _draft_engine = os.environ.get("ENGINE_DRAFT", "").strip().lower()
+    _spec = None
+    if _draft_engine == "dflash2":
+        from pathlib import Path as _Path
+        from mlx_vlm.speculative.drafters import load_drafter
+        from dflash2 import DFlash2Target
+        _draft, _kind = load_drafter(_Path("/Users/Shared/inkling2/dflash2"))
+        _facade = DFlash2Target(model)
+        _draft.valid_vocab_size = model.args.text.unpadded_vocab_size
+        _spec = {
+            "facade": _facade,
+            "draft": _draft,
+            "target_layer_ids": list(_draft.config.target_layer_ids),
+        }
+        print(f"  dflash2: target layer ids {_spec['target_layer_ids']}", file=sys.stderr, flush=True)
+
     print(json.dumps({"ready": True}), flush=True)
 
     def last_row_logits(tokens, cache):
@@ -53,7 +69,56 @@ def main():
         logits = mx.tanh(logits / softcap) * softcap
         return logits[..., : text.unpadded_vocab_size]
 
+    def run_generate_spec(prompt, max_new_tokens, eos):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        out = _spec["facade"](
+            tokens,
+            cache=cache,
+            capture_layer_ids=_spec["target_layer_ids"],
+            logits_last=True,
+        )
+        mx.eval(out.logits)
+        bonus = int(mx.argmax(out.logits[0, -1]).item())
+        hidden = mx.concatenate(out.hidden_states, axis=-1)
+        mx.eval(hidden)
+        emitted = 0
+        if bonus != eos:
+            print('{"t": ' + str(bonus) + '}', flush=True)
+            emitted = 1
+        if bonus != eos and emitted < max_new_tokens:
+            from mlx_vlm.speculative.dflash import _dflash_rounds
+            sampler = lambda logits: mx.argmax(logits, axis=-1)
+            gen = _dflash_rounds(
+                _spec["facade"],
+                _spec["draft"],
+                cache,
+                hidden,
+                first_bonus=bonus,
+                max_tokens=max_new_tokens,
+                sampler=sampler,
+                greedy_sampling=True,
+                token_dtype=mx.int32,
+            )
+            for tok, _ in gen:
+                if tok == eos:
+                    break
+                print('{"t": ' + str(tok) + '}', flush=True)
+                emitted += 1
+                if emitted >= max_new_tokens:
+                    break
+            if os.environ.get("ENGINE_DRAFT_STATS"):
+                _draft_obj = _spec["draft"]
+                _acc = list(getattr(_draft_obj, "accept_lens", []))
+                _dr = list(getattr(_draft_obj, "draft_lens", []))
+                _tot_acc = sum(float(a) for a in _acc)
+                _tot_dr = sum(int(d) for d in _dr)
+                print(f"dflash2 stats: rounds={len(_acc)} mean_accepted={_tot_acc/max(1,len(_acc)):.3f} max_accepted={max(_acc) if _acc else 0} draft_total={_tot_dr} acceptance_rate={_tot_acc/max(1,_tot_dr):.3f} total_accepted={_tot_acc:.1f}", file=sys.stderr, flush=True)
+        print(json.dumps({"done": True}), flush=True)
+
     def run_generate(prompt, max_new_tokens, eos):
+        if _spec is not None:
+            return run_generate_spec(prompt, max_new_tokens, eos)
         cache = model.make_cache()
         tokens = mx.array(prompt, dtype=mx.int32)[None]
         logits = last_row_logits(tokens, cache)

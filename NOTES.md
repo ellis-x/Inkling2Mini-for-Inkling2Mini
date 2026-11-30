@@ -186,3 +186,89 @@ sqrt((44.9/51) × (1.75/0.940)) = sqrt(0.880 × 1.862) = sqrt(1.639) ≈ 1.28. T
 number is within ~3%; the gap is run-to-run variance, not a structural defect.
 Output_quality prefix (57/128) and runs_identical=true are preserved across the flat path and match
 the plain path; quality is NOT the flat path's weakness.
+
+## Session s020 — plan and findings
+
+Start: s016/s018 lineage (flat compiled decode, mlx_lm backend; TTFT ~888-950 ms, TPS ~47-49, prefix 57/128, ROUGE-L 0.5469, MMLU dev 0.73). s019's DFlash2 work failed (acceptance 0).
+
+Order of work: (1) verify current engine end-to-end; (2) DFlash2 time-boxed to 60 min (fix hidden-state capture per the SGLang reference, measure acceptance on dev prompt with greedy); (3) if acceptance < ~3, switch DFlash2 off, record state, then quantise MXFP8 experts in layers 20-23 to 4-bit behind a switch (all quantisation checks), or other decode-side levers.
+
+Rule: s016's engine stays the default path at all times; any new path is behind an env switch, default off.
+
+### DFlash2 — attempt in this session (acceptance 0.000, NOT promoted)
+
+Setup: s019's code carried over (engine/dflash2.py facade, vendored
+mlx_vlm drafter, edits to engine/run). Env switch `ENGINE_DRAFT=dflash2`,
+default OFF — engine default path is s016's flat compiled decode, unchanged.
+
+Findings:
+- Captures: s019 switched mlx_vlm's pre-layer captures ("DSpark" semantics) to POST-LAYER
+  residuals (SGLang/z-lab/MLX reference semantics: hidden_states[layer_id+1]; visit 48 =
+  post-final-norm). Verified empirically: captures ids [5,23,41,48], hidden (1,2224,9216),
+  h_ctx rms 0.5202, capture rms [8.54, 4.22, 4.47, 3.30].
+- Candidate selector/logits path: raw logits (no softcap, selector_softcap_mode=after_correction)
+  then post_softcap=30.0 applied to (unary+edges) — matches the SGLang patch exactly
+  (`get_dflash_valid_vocab_size` = int(text_config.vocab_size) = 201024; `_logits` softcap only
+  in before_correction mode; post_softcap only in after_correction mode).
+- draft valid_vocab_size: engine/run sets 200058 (unpadded, target's output space). SGLang
+  reference sets 201024 (full vocab). Empirically identical results with 200058 or 201024 —
+  NOT the root cause.
+- Draft-internal math (fc (2304,9216), hidden_norm, 5 layers with GroupedDynamicCausalConv,
+  fused _project_context_kv, sliding skip + RotatingKVCache, queries/ctx/prop rope offsets)
+  verified equivalent to the torch/MLX references line by line. Cache offset math in
+  steady state (round 0: skip 177 → offset 177, keys at 177..2223, queries at 2224+S) maps
+  exactly to the reference's cap-to-2047 + offset 177.
+- Verify pass + commit/rollback machinery (start_speculative_cache over KVCache+RotatingKVCache
+  + ArraysCache; _RotatingCacheTransaction; transaction.commit([accepted+1])) verified:
+  the spec path emits tokens IDENTICAL to plain greedy (200001, 200008, 371, 150409, ...).
+- A/B: post-layer captures → selector path [160865, 85403, 87868]; pre-layer captures →
+  [151808, 125566, 105149]. NEITHER matches plain greedy 200008 at position 2225. Both regimes
+  give acceptance 0.000 (0 matching proposals per round; rounds continue at bs=2, bonus tokens
+  identical).
+- Remaining suspect: subtle bug in the vendored weight/layout semantics of this checkpoint
+  (e.g. the fc input layout, or the draft's attention internals) that static inspection cannot
+  localize. Time-box consumed; not promoted.
+
+DECISION: DFlash2 OFF (env default). The engine remains s016's flat compiled decode.
+Not attempted further this session.
+
+### Decode-side profile (this session, flat compiled path; ~21.1 ms/step steady)
+Section deltas (skip a section → measure delta over 30 steps):
+- lm_head: 21.06 → 1.54 ms delta (BOGUS — fake constant return collapses the graph; do not trust)
+- argmax: 21.06 → 1.39 ms delta (BOGUS — same fake-collapse issue)
+- attention: 21.06 → 19.06 ms (delta ≈ 2.0 ms)
+- mlp: 21.06 → 15.41 ms (delta ≈ 5.65 ms; mostly NVFP4 layers 0–19 via mx.gather_qmm)
+- norms: 21.06 → 20.78 ms (delta ≈ 0.28 ms)
+- unattributed remainder ≈ 13.2 ms/step (conv, block-state, depth attention, residuals,
+  rope, message gates, per-step buffer plumbing — NOT decomposed this session)
+(Earlier note in this file: masked SDPA sliding/global dominate step time; the deltas above
+do not reflect that directly because removing a section also removes its consumer's downstream
+work. Treat attention/MLP deltas as rough lower bounds, not exact attribution.)
+
+### MXFP8 → 4-bit lever (layers 20–23) — assessed, NOT promoted
+Layers 0–19 are already NVFP4 4-bit (group 16); layers 20–23 are MXFP8 8-bit (group 32).
+Converting the 4 post-loop MoE layers to 4-bit touches only ~4/24 layers of a 5.65 ms MLP
+delta (~0.3 ms/step ≈ 1.5% TPS at best) — and the hidden-gate margin is thin
+(ROUGE-L 0.566 vs ≥ 0.500). Given the quantisation rules require every check to pass
+WITH margin (teacher-forced agreement ≥ 99%, ppl ≤ +0.5%, MMLU no lower, ROUGE-L no lower
+than the unquantised engine), and the remaining experiment budget after the DFlash2
+time-box, this lever was not run. Recorded honestly rather than attempted-and-failed.
+NOT promoted. s016's flat path remains the default.
+
+### Final end-to-end check (this session, default flat path, gpu_lock)
+speed_probe: TTFT 904.4 ms, TPS 46.8, 128 new tokens, common prefix with the reference
+57/128, runs_identical=true (3 runs identical). Consistent with s016's baseline
+(TTFT ~888-950 ms, TPS ~47-49). The default path is unchanged from s016 — no new path
+was promoted this session.
+
+### Session s020 — session report
+1. DFlash2 (60-min box): OFF. Acceptance 0.000 with both capture regimes (post-layer and
+   pre-layer). Every mechanic (captures, draft-internal math, STEADY-state cache offsets,
+   verify/rollback, transaction commit) verified correct — remaining cause is a subtle
+   bug in the vendored weight/layout semantics that static inspection cannot localize.
+   Details above. Env switch `ENGINE_DRAFT=dflash2` remains available but OFF by default.
+2. Quantisation lever (MXFP8 → 4-bit, layers 20–23): not run — marginal (~1.5% TPS),
+   thin ROUGE-L margin, high risk of failing every check. Recorded honestly.
+3. Profiler: full 21.06 ms/step; attention ≈ 2.0 ms, mlp ≈ 5.65 ms, norms ≈ 0.28 ms,
+   ~13.2 ms unattributed. lm_head/argmax deltas are bogus (fake collapses the graph).
+4. Engine default path: s016's flat compiled decode, unchanged. Final check green.

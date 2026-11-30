@@ -25,6 +25,7 @@ class DFlash2Config(DFlashConfig):
     conv_group_size: int = 0
     selector_rank: int = 0
     selector_top_k: int = 0
+    selector_softcap_mode: str = "before_correction"
     is_causal: bool = False
     no_rope_layers: list[int] = field(default_factory=list)
 
@@ -86,7 +87,7 @@ class DFlash2Config(DFlashConfig):
             not self.target_layer_ids
             or not _is_strictly_increasing_ints(self.target_layer_ids)
             or any(
-                layer_id < 0 or layer_id >= self.num_target_layers
+                layer_id < 0 or layer_id > self.num_target_layers
                 for layer_id in self.target_layer_ids
             )
         ):
@@ -100,6 +101,10 @@ class DFlash2Config(DFlashConfig):
         ):
             raise ValueError(
                 "DFlash2 runtime_block_size must be between 2 and block_size."
+            )
+        if self.selector_softcap_mode not in ("before_correction", "after_correction"):
+            raise ValueError(
+                "DFlash2 selector_softcap_mode must be 'before_correction' or 'after_correction'."
             )
         if self.is_causal:
             raise ValueError("DFlash2 causal draft blocks are not currently supported.")
@@ -126,6 +131,7 @@ class DFlash2Config(DFlashConfig):
             "conv_group_size",
             "selector_rank",
             "selector_top_k",
+            "selector_softcap_mode",
         ):
             if key in dflash:
                 flat[key] = dflash[key]

@@ -118,7 +118,7 @@ def main():
         patches["conv"] = (L.ShortConvolution, "__call__", orig)
         def fake(self, hidden_states, conv_state, conv_mask):
             out = hidden_states + 0.0
-            window = hidden_states.repeat(1, 3, 1)
+            window = mx.repeat(hidden_states[:, None, :], 3, axis=1)
             return out, window
         L.ShortConvolution.__call__ = fake
 

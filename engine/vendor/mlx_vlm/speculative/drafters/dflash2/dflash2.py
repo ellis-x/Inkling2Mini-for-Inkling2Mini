@@ -127,6 +127,9 @@ class CandidateSelector(nn.Module):
         anchor_ids: mx.array,
         sampler: Callable[[mx.array], mx.array],
     ) -> mx.array:
+        valid_vocab_size = getattr(self, "valid_vocab_size", None)
+        if valid_vocab_size is not None and int(valid_vocab_size) > 0:
+            logits = logits[..., : int(valid_vocab_size)]
         candidates = mx.argpartition(logits, -self.top_k, axis=-1)[..., -self.top_k :]
         unary = mx.take_along_axis(logits, candidates, axis=-1)
         hidden = self.hidden_projection(hidden)
@@ -141,6 +144,9 @@ class CandidateSelector(nn.Module):
                 axis=-1,
             )
             scores = unary[:, position] + edges
+            cap = getattr(self, "post_softcap", None)
+            if cap:
+                scores = cap * mx.tanh(scores / cap)
             selected = (
                 sample_proposal(scores)
                 if callable(sample_proposal)
@@ -162,6 +168,21 @@ class DFlash2DraftModel(DFlashDraftModel):
     def __init__(self, config: DFlash2Config):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(config)
+        self.selector_softcap_mode = getattr(config, "selector_softcap_mode", None) or "before_correction"
+        self.candidate_selector.post_softcap = (
+            config.final_logit_softcapping
+            if self.selector_softcap_mode == "after_correction"
+            else None
+        )
+        self.candidate_selector.valid_vocab_size = getattr(config, "valid_vocab_size", None)
+
+    @property
+    def valid_vocab_size(self):
+        return self.candidate_selector.valid_vocab_size
+
+    @valid_vocab_size.setter
+    def valid_vocab_size(self, value):
+        self.candidate_selector.valid_vocab_size = int(value) if value is not None else None
 
     def validate_target_compatibility(self, target_model) -> None:
         validate_dflash_target(self.config, target_model, "DFlash2")
@@ -180,7 +201,10 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     def _logits(self, hidden: mx.array) -> mx.array:
         logits = self.lm_head(hidden) * self.config.output_multiplier
-        if self.config.final_logit_softcapping is not None:
+        if (
+            self.selector_softcap_mode == "before_correction"
+            and self.config.final_logit_softcapping is not None
+        ):
             softcap = self.config.final_logit_softcapping
             logits = mx.tanh(logits / softcap) * softcap
         return logits
