@@ -1,0 +1,15 @@
+# Build outputs and caches are not archived: InfiniEvolve archives the workspace as a git diff, so keep only
+# source here. Build into $ENGINE_CACHE, a build/ directory, or /Users/Shared/inkling2/artifacts/<yours>/.
+.engine-cache/
+.tmp/
+build/
+build-*/
+__pycache__/
+*.o
+*.a
+*.dylib
+*.so
+*.metallib
+*.gguf
+*.safetensors
+*.npz
