@@ -1197,3 +1197,140 @@ only the expert half of that gap. Verdict: NOT worth vendoring/wiring this
 session; it would only keep the same structural blocker. Note for later
 sessions: the flat L=1 engine (default) is what the hidden eval measures;
 the L=4 path is speculation-only and already rejected by s030.
+
+## Session s032 — prefill NAX attention paths (measured, NOT shipped)
+
+Context: s031 left the default engine at ~57-63 TPS, TTFT ~851 ms (drift 2/24,
+mean ROUGE-L 0.9733, mean top-1 0.997456, MMLU dev 0.73). This session is about
+PREFILL (TTFT), not decode: the score is sqrt(TPS x TTFT) and prefill has the
+most headroom left (s027: prefill is CPU-enqueue-bound, ~834-846 ms). Plan:
+(1) measure every prefill op class, (2) attention (python + native NAX paths),
+(3) MoE, (4) convs/message gates — each behind its own switch, decode path
+untouched, full gate before making any switch the default.
+
+### Step 1 — measurement
+
+Prefill path: plain eager loop, L>1 (no flat prefill), 48 layer visits/token
+(24 layers, 3-pass loop 6-17; 20 sliding-window layers + 4 global).
+
+Per-op-class (isolated, honest per-call timing — mx.eval after every call,
+30 iters after 5 warmup, dev prompt 2224 tokens):
+- attention (engine's own simdgroup `relative_attention` kernel, bf16):
+  sliding 2.459 ms (40 visits) / full 3.335 ms (8 visits) — TOTAL 125.0 ms
+- vendored python NAX path (`relative_attention_nax`, mx.fast.scaled_dot_product_attention):
+  sliding 2.249 ms / full 2.919 ms — TOTAL 113.3 ms
+- vendored native NAX path (libinkling_flash_attn.dylib, zero-mask NAX flash):
+  sliding 1.373 ms / full 1.809 ms — TOTAL 69.4 ms (44% faster per-visit)
+- MoE experts (`mx.gather_qmm`, sorted_indices=True, rhs_indices sorted):
+  NAX dispatch confirmed from MLX 0.32.5 source (gather_qmm_rhs_nax; bm=64 since
+  M/E = 17792/128 = 139 > 64) — NOT naive. Effective throughput est. ~26 TF/s
+  wall-clock (barrier-inflated section timing: 0.368 s / 48 visits ~ 7.7 ms,
+  ~37 TF/s at the s016-profile level; barrier numbers here overstate per-call
+  time). native inkling-mlx prefill_moe_nax claims 21.9-27.1 TF/s — same band —
+  not worth the CPU-side syncs.
+- convs: fused `short_conv` Metal kernel (write_window=False for fresh prefill) — already fused since s012/s016.
+- message gates: `_message_gate_fused` (mx.compile, shapeless, gated on L>1) — already fused since s016.
+- embed/norms/final/lm_head: ~0.1-0.15 ms per visit combined, not touched.
+
+Wall-clock (engine-level, 3-run median): default TTFT 840.4 ms (858.4/840.4/838.1),
+total32 ~139-1450 ms. Prefill is CPU-enqueue-bound (~834 ms of the ~840 ms).
+
+### Step 2 — attention (both paths wired, unit-tested, measured)
+
+Vendored (provenance: github.com/Balllvin/inkling-mlx @ e9c9113, MIT; only the
+two prefill attention paths + LICENSE/PROVENANCE; the native dylib is compiled
+in engine/build and never committed):
+- engine/vendor/inkling_mlx/attention_nax.py — pure-Python relative_attention_nax
+  (folds rel bias into an additive mask built tile-by-tile for sliding layers;
+  q_blk 256 for sliding; single mask + mx.fast.scaled_dot_product_attention for
+  full layers, using MLX's NAX steel attention on M5).
+- engine/vendor/inkling_mlx/flash_attn_native.py + native/flash_attn_nax.mm/.h —
+  the zero-mask NAX flash attention (clang++ -ObjC++ -std=c++20 -O3 -fobjc-arc
+  -shared -fPIC -framework Metal -framework Foundation; engine/build/libinkling_flash_attn.dylib,
+  verified loading). This path forces per-visit mx.eval + np.asarray (CPU copies
+  of ~20 MB of tensors), so it is not async-friendly.
+- Switch: ENGINE_PREFILL_ATTN_NAX = off (default) / python / native / auto,
+  L>1 and B==1 only; decode path (L=1) untouched. Fall-through to the default
+  path on any failure; the native dylib is optional (python path remains).
+- Wiring: engine/vendor/mlx_lm/models/inkling2/layers.py — position_bias is
+  skipped on the NAX branch; all else (q/k/v prep, cache update, o_proj, gate)
+  is shared.
+
+Unit test (dev/test_prefill_attn_nax.py, fresh bf16 tensors from all 48 real
+visits, S=L, key_start=zeros):
+- python: max_diff 0.1367 (mean 0.0681); sliding 0.0625 / full 0.125 max
+- native: max_diff 0.0625 (mean 0.0566); sliding 0.0625 / full 0.0625 max;
+  native succeeded 48/48 (including all 8 full-attention visits)
+- Both are bf16-noise level vs the default path.
+
+Engine-level 3-run medians on the speed prompt (default vs python vs native):
+- default: TTFT 840.4 ms — identical tokens across runs
+- python: TTFT 836.1 ms (848.2/821.2/836.1) — tokens identical to default
+- native: TTFT 820.2 ms (872.9/817.9/820.2) — tokens identical through position 3,
+  then positions 4-5 flip (171960→159306, 149887→149916); runs_identical within config
+
+Gate: median TTFT >= 5% lower, TPS not worse, fidelity not worse — both FAIL:
+- python: -0.5% median TTFT (836.1 vs 840.4), tokens identical — no gain
+- native: -2.4% median TTFT (820.2 vs 840.4), 2 greedy-position flips — below bar
+Ship OFF. Both numbers are honest: engine-level 3-run medians on the same
+machine, same prompt; within-config spread is ~10-40 ms, so native's 2.4% is
+at the noise floor, not a 5% win.
+
+### Step 3 — MoE
+
+Already on NAX — no further work. The native prefill_moe_nax vendored in the
+repo (moe_kernels.py / native/prefill_moe_nax.mm) claims 21.9-27.1 TF/s — the
+same band as the already-NAX gather_qmm path, plus per-call CPU syncs. Not
+worth the risk. The M=1 decode kernel (s031) stays opt-in OFF.
+
+### Step 4 — convs + message gates
+
+Already fused since s016/s012 (short_conv Metal kernel for prefill, and the
+mx.compile-fused message gate). Not touched.
+
+### Prompt-length smoke (default engine, all lengths pass)
+
+L=1/7/300/1024/1025/2300/4000: all emit 4 tokens, no crash; TTFT 49-1539 ms
+(L=4000: 1539.6 ms). Prose (73-token English): TTFT 140.2 ms, head
+[150266, 149933, 149935, 149878]. French (71 tokens): TTFT 90.5 ms, head
+[155066, 150139, 164139, 12]. No failures, no outlier latencies.
+
+### Decision
+
+ENGINE_PREFILL_ATTN_NAX=off — the default engine ships unchanged (s031 config:
+8-bit attention layers 18-23, no kernel, opt-in M=1 MoE OFF). Neither NAX path
+clears the 5% TTFT bar; the python path is not faster in-engine and adds a
+latency-neutral branch; the native path flips 2 greedy positions for 2.4%.
+The hidden quality margin is thin (ROUGE-L 0.566 vs 0.5 bar) — keep the shipped
+default.
+
+SESSION-REPORT-BEGIN
+
+Approach: (1) measure, don't guess — profiled every prefill op class on the real
+2224-token prompt, honest per-call timing (fixed a lazy-final-eval bug in the
+harnesses). (2) Attention — vendored both inkling-mlx prefill paths (pure-python
+NAX + native flash-attn NAX dylib, compiled, never committed) behind
+ENGINE_PREFILL_ATTN_NAX, unit-tested all 48 visits, wired behind the switch, and
+measured at engine level. (3) MoE — gate condition not met (already NAX).
+(4) convs/message gates — already fused. Gate applied to both attention paths:
+neither clears the >=5% median TTFT bar with fidelity not worse — ship OFF.
+
+Results: default engine unchanged (TTFT 840.4 ms median, tokens identical across
+runs; s031 numbers unchanged: drift 2/24, ROUGE-L 0.9733, top-1 0.997456, MMLU
+0.73). Measured, NOT shipped: python NAX path (median 836.1 ms, tokens identical,
+-0.5% — no gain), native NAX path (median 820.2 ms, 2 greedy-position flips,
+-2.4% — below bar). Both unit-tested clean (python max_diff 0.1367, native max_diff
+0.0625, native 48/48). Prompt-length smoke: lengths 1, 7, 300, 1024, 1025, 2300,
+4000 all pass; prose and non-English pass and are no slower.
+
+Did not promote: python + native NAX attention (both fail the TTFT bar), native
+prefill MoE (not needed — already NAX), grouped MoE (not vendored, same
+structural blocker), anything touching decode.
+
+Next: if a real prefill win is needed, the promising direction is a CPU-enqueue-
+side fix (the prefill is CPU-enqueue-bound at ~834 ms, GPU has headroom), not
+GPU-side op swaps. Attention paths are ready to wire if the CPU-enqueue bottleneck
+moves. The native lib is present in engine/build (gitignored) for whoever flips
+ENGINE_PREFILL_ATTN_NAX=native.
+
+SESSION-REPORT-END

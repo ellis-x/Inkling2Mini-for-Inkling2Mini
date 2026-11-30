@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+import os
 from functools import partial
 from typing import Any
 
@@ -13,6 +14,15 @@ from mlx_lm.layers.moe import SwitchLinear, _gather_sort, _scatter_unsort
 from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
 from mlx_lm.models.inkling2.config import TextArgs
 from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
+
+try:
+    from inkling_mlx.attention_nax import relative_attention_nax
+    from inkling_mlx.flash_attn_native import relative_attention_nax_native
+    _NAX_ATTN_IMPORTS = True
+except Exception:  # vendored native lib missing — keep the engine alive
+    relative_attention_nax = None
+    relative_attention_nax_native = None
+    _NAX_ATTN_IMPORTS = False
 
 __all__ = [
     "Attention",
@@ -42,6 +52,22 @@ _ROUTER_SCORE_EPS = 1e-20
 
 def _use_kernels() -> bool:
     return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
+# Prefill attention NAX switch (L > 1 only; the L=1 decode path is unchanged).
+#   off    -> current engine relative_attention path (default)
+#   python -> inkling-mlx pure-Python NAX SDPA (rel table materialised)
+#   native -> inkling-mlx native zero-mask NAX flash attention (needs dylib)
+#   auto   -> native if available/usable, else pure Python
+_PREFILL_ATTN_NAX = os.environ.get("ENGINE_PREFILL_ATTN_NAX", "off").strip().lower()
+
+
+def _prefill_nax_mode() -> str:
+    if not _NAX_ATTN_IMPORTS:
+        return "off"
+    if _PREFILL_ATTN_NAX in ("python", "native", "auto"):
+        return _PREFILL_ATTN_NAX
+    return "off"
 
 
 def _heads_kernel_prepare(query_states, key_states, value_states, relative_states,
@@ -400,20 +426,84 @@ class Attention(nn.Module):
             relative_states = (relative_states.astype(mx.float32) * tau).astype(
                 relative_states.dtype
             )
-        position_bias = self.rel_logits_proj(relative_states)
 
-        query_states = query_states.transpose(0, 2, 1, 3)
-        key_states = key_states.transpose(0, 2, 1, 3)
-        value_states = value_states.transpose(0, 2, 1, 3)
+        nax_mode = _prefill_nax_mode()
+        query_states_t = query_states.transpose(0, 2, 1, 3)
+        key_states_t = key_states.transpose(0, 2, 1, 3)
+        value_states_t = value_states.transpose(0, 2, 1, 3)
         if cache is not None:
-            key_states, value_states = cache.update_and_fetch(key_states, value_states)
+            key_states_t, value_states_t = cache.update_and_fetch(key_states_t, value_states_t)
+
+        if (
+            nax_mode != "off"
+            and L > 1
+            and B == 1
+            and query_states_t.dtype == key_states_t.dtype == value_states_t.dtype == mx.bfloat16
+            and _use_kernels()
+        ):
+            r_vec = relative_states.reshape(B, L, self.num_heads, 16)
+            attn_output = self._attention_nax(
+                query_states_t, key_states_t, value_states_t, r_vec, sinks, cache, nax_mode
+            )
+            if attn_output is not None:
+                attn_output = attn_output.reshape(B, L, -1).astype(mx.float32)
+                attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
+                return self.o_proj(attn_output.astype(gate.dtype))
+            # NAX path unavailable/failed: fall through to the default path.
+
+        position_bias = self.rel_logits_proj(relative_states)
         attn_output = self._attention(
-            query_states, key_states, value_states, position_bias, sinks, cache
+            query_states_t, key_states_t, value_states_t, position_bias, sinks, cache
         )
 
         attn_output = attn_output.reshape(B, L, -1).astype(mx.float32)
         attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
         return self.o_proj(attn_output.astype(gate.dtype))
+
+    def _attention_nax(
+        self, query, key, value, r_vec, sinks, cache, mode: str
+    ):
+        """Prefill attention on the NAX paths. Returns None if not usable.
+
+        key/value already passed through cache.update_and_fetch. q/k/v/rel are
+        bf16 with the same clip/RMS/tau as the default path.
+        """
+        B, Hq, L, _ = query.shape
+        S = key.shape[2]
+        end = cache.offset if cache is not None else L
+        key_start = mx.broadcast_to(S - end, (B,))
+
+        rel_proj_t = getattr(self, "_nax_rel_proj_t", None)
+        if rel_proj_t is None:
+            rel_proj_t = mx.contiguous(
+                self.rel_logits_proj.proj.T.astype(query.dtype)
+            )
+            rel_proj = mx.contiguous(self.rel_logits_proj.proj.astype(query.dtype))
+            object.__setattr__(self, "_nax_rel_proj_t", rel_proj_t)
+            object.__setattr__(self, "_nax_rel_proj", rel_proj)
+        rel_proj = getattr(self, "_nax_rel_proj", None)
+
+        native_tried = mode in ("native", "auto")
+        if native_tried and query.shape[-1] == 128 and r_vec.shape[-1] == 16:
+            # Match inkling-mlx's dispatcher: native for large batches, and for
+            # full layers when the key span is deep.
+            if B * L >= 1024 or (not self.sliding_window and S >= 2048):
+                out = relative_attention_nax_native(
+                    query, key, value, r_vec, rel_proj_t, sinks,
+                    scale=self.scaling,
+                    window=self.sliding_window,
+                    key_start=key_start,
+                )
+                if out is not None:
+                    return out
+        # Pure-Python NAX path (used for short prompts and as the native fallback).
+        return relative_attention_nax(
+            query, key, value, r_vec, rel_proj_t, sinks,
+            scale=self.scaling,
+            window=self.sliding_window,
+            key_start=key_start,
+            rel_proj=rel_proj,
+        )
 
     def _attention(self, query, key, value, position_bias, sinks, cache) -> mx.array:
         B, _, L, _ = query.shape
