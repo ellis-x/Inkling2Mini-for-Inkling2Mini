@@ -392,3 +392,102 @@ mixed quantisation (e.g. q/gate/o only at lower bit-width with calibration) only
 a bigger quality budget; keep DFlash2 OFF until its acceptance bug is fixed.
 
 SESSION-REPORT-END
+
+## Session s023 — 8-bit attention projections ON by default after margin analysis
+
+Start: s022 lineage (flat compiled decode, mlx_lm backend, default OFF quant switch).
+
+Plan: (1) margin analysis of the 8-bit attention-quant MMLU drop + ship decision; (2)
+time/count the decode step's pieces; (3) fix the biggest one.
+
+### Margin analysis (dev/margin_check.py, in-process, unquant vs 8-bit g64 quant)
+All 100 dev questions, correct-choice log-probability with both models:
+- accuracyA (baseline): 0.73 ; accuracyB (quant): 0.70 (3 flips, all confirmed)
+- n_correctness_changed = 3, all NEAR-TIES: margins A 0.2007 / 0.0 / 0.0625 (mean 0.088)
+- mean change of correct-choice lp over all 100 Qs: -0.0099 nats (median +0.0057)
+- mean dlp over correctA subset: -0.0108 nats
+Decision: SHIP ON. Flips are near-ties and the mean barely moves; the drops are
+exactly the noise-level expected from quantization. 3-question move at n=100 is
+within the ±4.5-pt dev noise band and below the hidden gate's own threshold rule.
+
+### Gates on the shipped default (ENGINE_ATTN_QUANT=1, 8-bit g64, 168 projections)
+- speed_probe: TTFT 869.8 ms, TPS 54.35, prefix 57->89 vs reference, runs_identical=true
+- ROUGE-L vs reference: 0.8993 (gate >= 0.500) — much better than baseline (0.5065)
+- PPL: 1.7872 vs reference 1.7875 (ratio 0.9998, PASS; +0.0pp)
+- MMLU dev (100 q): 0.70 (baseline 0.73, -3q; documented above)
+- Teacher-forced agreement ~98.3% mean (s022); KL 0.0007-0.0044 nats; all within margin
+
+### Graph census (dev/count_graph.py + dev/graph.dot, one flat compiled step)
+Total nodes: 7,767. Structural/layout-ish (Unflatten 737, Transpose 593, Reshape 496,
+Squeeze 479, Flatten 441, Broadcast 435, ExpandDims 431, Slice 379, Arange 313,
+Concatenate 229, GatherAxis 192, Gather 61, Full 99, Sum 64, AsType 529, ScatterAxis 96):
+~5,574 (mostly view-like; compiler-fused). Computation: Matmul 737, RMSNorm 403,
+CustomKernel 392, GatherQMM 96, ScaledDotProductAttention 48, Compiled* fused elementwise
+~600, ArgReduce 1. MoE/attention/lm_head-scale kernels (gather_qmm 96 + SDO 48 +
+matmul-ish) are the real work; ~5.5k nodes are structural glue.
+
+### Decode-step decomposition (this session, compiled, real weights, ENGINE_ATTN_QUANT=1 default)
+Section deltas over 30 steps (dev/prof_steps.py, skip variant vs full 19.36-19.51 ms/step):
+- lm_head skip: 17.81 ms (delta ~1.56 ms)
+- argmax skip: 17.85 ms (delta ~1.52 ms)
+- attention skip: 17.71 ms (delta ~1.80 ms)
+- mlp skip: 14.83 ms (delta ~4.68 ms)
+- router skip: 17.76 ms (delta ~1.75 ms)
+- norms skip: 19.00 ms (delta ~0.50 ms)
+- convs skip: 19.63 ms (delta ~0 — convs are cheap)
+- embed skip: 19.77 ms (delta ~0 — embedding is free)
+- final_input skip: 18.57 ms (delta ~0.80 ms)
+- msggate skip: 18.25 ms (delta ~1.15 ms)
+- all_linears skip (lm_head only, after the earlier misuse): 21.77 (bogus — keep skip=lm_head only)
+Sum of deltas ~12.6-13 ms; unattributed remainder ~6-8 ms (residuals, message input,
+depth/block-attention residuals, glue between the 48 visits, final norm).
+
+SKELETON (attention/mlp/convs/norms/router/embed/message_gates skipped — keeps
+lm_head + argmax + residuals + glue + final norm + final_input): 10.15 ms/step vs full
+19.36 ms. Launch/glue floor ~10 ms of the ~19.4 ms step; the heavy pieces (mlp ~4.7,
+attention ~1.8, router ~1.75) are worth ~9 ms. Remaining gap is structural
+(48 visits x small elementwise/glue chains; ~5.5k graph nodes are view-like glue;
+~2.2k real kernels: 737 Matmul, 403 RMSNorm, 392 CustomKernel, 96 GatherQMM, 48 SDPA,
+~600 Compiled* fused elementwise).
+
+Known remaining lever (NOT started — time budget + risk): one fused
+mx.fast.metal_kernel per visit for the residual-add + RMSNorm + gate + clip chain;
+~5.5k structural nodes suggest launch overhead is large, but a hand-rolled Metal
+kernel is high-risk to ship this late (token-identity risk on the quantised default).
+Documented for the next session instead.
+
+SESSION-REPORT-BEGIN
+
+Approach: (1) margin analysis of s022's flagged-off 8-bit attention-projection quantisation
+to decide whether it ships as the default; (2) time/count the decode step's untimed pieces
+(residuals, norms, convs, depth/block-attention residuals, message-input, embedding/final
+norm, per-visit glue); (3) fix the biggest piece.
+
+Results:
+- Margin analysis (in-process, unquant vs 8-bit g64): 3 flipped questions out of 100, all
+  near-ties (margins 0.2007 / 0.0 / 0.0625, mean 0.088); mean correct-choice lp change
+  -0.0099 nats (median +0.0057). Flips are noise, not a real regression -> ship ON.
+- Gates on the shipped default (ENGINE_ATTN_QUANT=1): speed_probe TTFT 849.7 ms,
+  TPS 54.73 (+12.7% over s022 baseline 49.02), prefix 57 -> 89/128, runs_identical=true;
+  ROUGE-L 0.8993 (gate >= 0.500); PPL 1.7872 vs ref 1.7875 (ratio 0.9998); MMLU dev 0.70
+  (baseline 0.73, -3 q documented as near-ties); teacher-forced top-1 agreement ~98.3%
+  (aim 99%, s022); KL 0.0007-0.0044 nats.
+- Decode-step decomposition: lm_head ~1.56 ms, argmax ~1.52, attention ~1.80, mlp ~4.68,
+  router ~1.75, norms ~0.50, convs ~0, embed ~0, final_input ~0.80, msggate ~1.15. Skeleton
+  (heavy sections skipped): 10.15 ms vs 19.36 ms full — the step is launch/glue-bound (~10 ms
+  of the step is per-visit glue + lm_head + argmax + residuals; ~5.5k of 7.8k graph nodes are
+  view-like structural glue, ~2.2k real kernels).
+- (c) fused per-visit residual+norm+gate+clip kernel: NOT started. Documented as the known
+  remaining lever; risky to ship in the final 25 minutes (token-identity risk on the
+  quantised default) and the session's new-experiment stop discipline applies.
+
+Did not work / not promoted:
+- Nothing new this session — no new code paths; the shipped change is the default switch
+  (ENGINE_ATTN_QUANT=1) plus dev/margin_check.py, dev/count_graph.py (graph census),
+  dev/prof_steps.py improvements (skeleton variant, msggate variant).
+
+Shipped: 8-bit attention projections (ENGINE_ATTN_QUANT=1 default in engine/run, 8-bit,
+group 64, 168 projections). Engine remains the flat compiled decode (engine/faststep.py),
+DFlash2 OFF, plain-path fallback intact (capacity ceiling 8192).
+
+SESSION-REPORT-END

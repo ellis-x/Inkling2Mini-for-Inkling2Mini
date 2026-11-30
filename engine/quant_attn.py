@@ -1,6 +1,7 @@
 """8-bit quantization of the attention projections (q/k/v/r/gate/o/sink).
 
-Applied at load time, behind ENGINE_ATTN_QUANT (default off). Quantizing
+Applied at load time, behind ENGINE_ATTN_QUANT (default ON: 8-bit, group 64).
+Quantizing
 the bf16 attention Linear weights (affine, 8-bit) roughly halves their read
 cost — ~2.6 GB of the ~5.7 GB read per decode step.
 

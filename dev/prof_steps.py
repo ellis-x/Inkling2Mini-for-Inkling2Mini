@@ -29,6 +29,11 @@ MODEL = "/Users/Shared/inkling2/model-stage"
 def load():
     model, _ = load_model(Path(MODEL))
     model.eval()
+    import os
+    if os.environ.get("ENGINE_ATTN_QUANT", "1") != "0":
+        import quant_attn
+        quant_attn.quantize_attention(model, bits=int(os.environ.get("ENGINE_ATTN_BITS","8")), group_size=int(os.environ.get("ENGINE_ATTN_GROUP","64")))
+        print("  quantized for profiling", flush=True)
     p = json.loads(open(str(ROOT / "dev/speed_prompts.jsonl")).readline())
     prompt = p["tokens"]
     tokens = mx.array(prompt, dtype=mx.int32)[None]
@@ -110,6 +115,8 @@ def main():
         "norms": {"norms"},
         "router": {"router"},
         "embed": {"embed"},
+        "msggate": {"message_gates"},
+        "skeleton": {"attention", "mlp", "convs", "norms", "router", "embed", "message_gates"},
         "final_input": {"final_input"},
         "l2clip": {"l2clip"},
         "all_linears": {"all_linears"},
@@ -133,6 +140,7 @@ def main():
         orig_router = L.TopKRouter.__call__
         orig_bar = L.BlockAttentionResidual.__call__
         orig_l2 = L._l2_clip
+        orig_msggate = L.MessageGate.__call__
         orig_matrix = mx.matmul
         orig_mm = mx.matmul
         if "attention" in skip_map[v]:
@@ -165,13 +173,17 @@ def main():
             model.model.language_model.embed = _FakeEmbed(orig_embed)
             patches_to_restore.append((model.model.language_model, "embed", orig_embed))
         if "final_input" in skip_map[v]:
-            L.BlockAttentionResidual.__call__ = lambda self, block, partial: partial
+            def _bar_identity(self, block, partial):
+                q = self.query.shape[0] if self.query is not None else 1
+                return mx.broadcast_to(partial[None], (1, 1, q, partial.shape[-1]))
+            L.BlockAttentionResidual.__call__ = _bar_identity
         if "l2clip" in skip_map[v]:
             L._l2_clip = lambda hidden_states, scale, threshold: hidden_states
+        if "message_gates" in skip_map[v]:
+            L.MessageGate.__call__ = lambda self, hidden_states, message: hidden_states + message + 0.0
         if "all_linears" in skip_map[v]:
-            # Replace every nn.Linear __call__ with cheap identity-like ops
-            orig_matrix = mx.matmul
-            mx.matmul = lambda a, b: a
+            # Skip only lm_head, keeping the model path intact
+            model.lm_head.__call__ = lambda x: mx.zeros((1, 1, model.args.text.unpadded_vocab_size), dtype=mx.bfloat16)
         if "no_qmat" in skip_map[v]:
             orig_mm = mx.matmul
             def fake_mm(a, b):
@@ -211,6 +223,9 @@ def main():
                 L._l2_clip = orig_l2
             if "all_linears" in skip_map[v] or "no_qmat" in skip_map[v]:
                 mx.matmul = orig_matrix if "all_linears" in skip_map[v] else orig_mm
+            L.TopKRouter.__call__ = orig_router
+            L.BlockAttentionResidual.__call__ = orig_bar
+            L.MessageGate.__call__ = orig_msggate
 
 
 if __name__ == "__main__":

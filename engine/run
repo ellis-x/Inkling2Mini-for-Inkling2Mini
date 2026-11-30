@@ -39,7 +39,7 @@ def main():
     model, _config = load_model(Path(model_path))
     model.eval()
 
-    _attn_quant = os.environ.get("ENGINE_ATTN_QUANT", "0") != "0"
+    _attn_quant = os.environ.get("ENGINE_ATTN_QUANT", "1") != "0"
     if _attn_quant:
         bits = int(os.environ.get("ENGINE_ATTN_BITS", "8"))
         group = int(os.environ.get("ENGINE_ATTN_GROUP", "64"))
