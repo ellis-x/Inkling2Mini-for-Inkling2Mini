@@ -1,6 +1,6 @@
 # Inkling 2 Mini for Inkling 2 Mini · s033
 
-This branch is version **s033** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s033** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://ellis-x.github.io/post-inkling2-engine.html) experiment.
 
 - **What this session did:** Measured: the prefill is GPU-bound
 - **Started from:** s032 (branch `s032`)
@@ -10,4 +10,4 @@ The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine
 
 Benchmark and evaluation data (the speed prompt, MMLU questions, tokenised perplexity windows), debug dumps and build outputs are not included, nor are a few debug scripts that hard-coded the speed prompt's opening tokens, so the `dev/` scripts that read them will not run as is.
 
-All versions: see the `main` branch. The story: https://infinievolve.github.io/post-inkling2-engine.html
+All versions: see the `main` branch. The story: https://ellis-x.github.io/post-inkling2-engine.html
