@@ -349,6 +349,20 @@ class FlatRuntime:
         return self.offset_now() + max_new_tokens <= self.capacity
 
 
+def pick_capacity(prompt_len, max_new_tokens, max_capacity=8192):
+    """Size the global-KV flat buffer for this prompt.
+
+    Sliding layers keep their fixed window; only global layers grow. Returns
+    None when the request obviously exceeds the supported range (callers fall
+    back to the plain path).
+    """
+    need = prompt_len + max_new_tokens
+    if need > max_capacity:
+        return None
+    capacity = max(1024, (need + 255) // 256 * 256)
+    return capacity
+
+
 def warm_compile(model, capacity=4096, window=1024):
     """Trigger the trace/compile of the flat step once at startup.
 

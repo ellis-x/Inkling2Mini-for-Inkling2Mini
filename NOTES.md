@@ -115,3 +115,41 @@
 - Fusion stays in the tree as an OPT-IN (ENGINE_USE_FUSION=1) for debugging; the default
   ships separate projections. bench_flat.py and engine/run both gate on it. Shipped
   default verified at prefix 57/128, ROUGE-L 0.5469, MMLU 0.73, TPS 44.38, TTFT 947.6.
+
+## s009 — fused short-conv kernel + adaptive capacity (2026-11-27) — SHIPPED (default)
+- Fused depthwise short-conv Metal kernel (engine/vendor/mlx_lm/models/inkling2/kernels.py,
+  `short_conv`): replaces the vanilla `mx.conv1d` + fp32 residual add + 1/sqrt(K+1) divide (and
+  the window-gather) for the 4 short-convs per layer visit (k_sconv/v_sconv/post-att/post-mlp).
+  Verified end-to-end greedy tokens identical to vanilla 128/128 (prefill + decode, plain
+  and flat paths). The kernel emits only `out` (B, L, C) bf16; `ShortConvolution`
+  reconstructs the window via the vanilla `_conv_input` concat so the original (out, window)
+  contract is preserved — DecoderLayer, the speculative branch (update_window with full
+  window), and the flat compiled path are all unchanged in behavior.
+- TWO correctness bugs caught during verification (unit test alone did NOT catch them):
+  (a) kernel multiplied by `1/sqrt(K+1)` while the vanilla path divides in fp32 — different
+  bf16 rounding in some cases; (b) an earlier window reconstruction (out + state concat)
+  produced a wrong window. Both fixed; the final kernel divides in fp32 and the window is
+  rebuilt exactly as vanilla does.
+- CRITICAL: the kernel inputs/outputs must stay (B, L, C) bf16 and (C, K, 1) bf16 weight; gated
+  to `conv_mask is None` (single-sequence decode/prefill) and falls back to vanilla otherwise.
+- Adaptive per-prompt flat capacity (engine/compiled_decode.py `pick_capacity`): global-KV
+  flat buffer sized to `(prompt_len + max_new_tokens + 255)//256*256` (min 1024, max 8192)
+  instead of the fixed 4096. Sliding layers keep the 1024 window. Engine-side guard:
+  offset + max_new_tokens <= capacity (else plain fallback). bench_cap2.py: fixed 4096 =
+  22.42 ms/tok vs adaptive 2560 = 22.18 ms/tok (~1%).
+- Engine-level probe (default env, final fixed kernel + adaptive capacity): TTFT 922.3 ms
+  (was ~933-943), TPS 45.16 (was ~44.3-44.9), prefix 57/128, runs_identical=true, 128 tokens.
+  (A 890.4/45.46 probe earlier in the session was measured against the BUGGY version; after
+  fixing the kernel to produce the correct division, tokens stay identical at 922.3 ms.)
+- Prefill profile (dev/prof_prefill.py): language_model loop 0.912-0.931s; lm_head last-row
+  0.002-0.009s; softcap+slice ~0ms — TTFT is all in the loop (embed + 48 layer visits).
+- Quality gates (default env, final kernel + adaptive capacity): ROUGE-L 0.5469 (matches
+  baseline 0.5469; the buggy first version read 0.5312 on both flat and plain paths and was
+  caught by the token-identity check), MMLU dev 0.73 (unchanged), prefix 57/128,
+  runs_identical=true.
+- Identity checks: vanilla-vs-flat bench_flat 128/128 identical (1.246x; 22.5 vs 28.05 ms/tok);
+  fused-kernel-vs-vanilla (128 tokens) 128/128 identical; adaptive capacity 2560 vs fixed 4096
+  (bench_cap2.py: 22.18 vs 22.42 ms/tok, ~1%).
+- Short-prompt smoke test (220 tokens -> 20 generated, adaptive capacity 1024 path): OK.
+- DSpark speculative path unchanged (dead code on the mlx_lm backend; kept alive in the
+  vendored layers.py for the mlx_vlm backend, which uses its own model files).

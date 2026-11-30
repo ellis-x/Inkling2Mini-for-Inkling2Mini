@@ -157,8 +157,11 @@ def main():
         flat = None
         if _flat_ok:
             try:
-                from compiled_decode import FlatRuntime
-                fr = FlatRuntime(model, cache, capacity=4096, window=1024)
+                from compiled_decode import FlatRuntime, pick_capacity
+                capacity = pick_capacity(len(prompt), max_new_tokens, max_capacity=8192)
+                if capacity is None:
+                    raise RuntimeError("prompt too long for flat decode")
+                fr = FlatRuntime(model, cache, capacity=capacity, window=1024)
                 if fr.can_handle(max_new_tokens):
                     flat = fr
                 else:

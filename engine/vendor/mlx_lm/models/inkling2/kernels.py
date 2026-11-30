@@ -1,5 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
+import math
+
 import mlx.core as mx
 
 from mlx_lm.kernels.common import row_threads, scalar
@@ -409,3 +411,87 @@ def prepare_attention_heads(q, k, v, r, q_scale, r_scale, clip, rel_clip, eps):
         output_shapes=[q.shape, k.shape, v.shape, r.shape],
         output_dtypes=[mx.bfloat16] * 4,
     )
+
+
+
+# Fused depthwise short-conv (K-tap, no padding) with fp32 residual and
+# 1/sqrt(K+1) scaling, matching mlx_lm's ShortConvolution exactly.
+_SHORT_CONV_SOURCE = r"""
+const int chan = int(thread_position_in_grid.x);
+const int time = int(thread_position_in_grid.y);
+const int batch = int(thread_position_in_grid.z);
+
+const int C = params[0];
+const int K = params[1];
+const int L = params[2];
+const int B = params[3];
+if (chan >= C || batch >= B) return;
+const int KN = K - 1;
+const float sqrtK = scalarvalue;
+
+int base = ((batch * L) + time) * C + chan;
+float sum = 0.0f;
+for (int k = 0; k < K; k++) {
+    int j = time + k;
+    float v;
+    if (j < KN) {
+        v = float(state[(batch * KN + j) * C + chan]);
+    } else {
+        v = float(x[((batch * L) + (j - KN)) * C + chan]);
+    }
+    sum += float(weight[chan * K + k]) * v;
+}
+// The reference conv rounds to BF16 before adding the fp32 residual.
+sum = float(bfloat16_t(sum));
+float res = float(x[base]);
+out[base] = bfloat16_t((sum + res) / sqrtK);
+"""
+
+_short_conv_kernel = mx.fast.metal_kernel(
+    name="short_conv",
+    input_names=["x", "state", "weight", "params", "scalarvalue"],
+    output_names=["out"],
+    source=_SHORT_CONV_SOURCE,
+)
+
+
+def short_conv(x, state, weight, *, kernel_size=4, sqrt_k_plus_1=None):
+    """Depthwise conv + fp32 residual + /sqrt(K+1).
+
+    x: (B, L, C) bf16; state: (B, K-1, C) bf16 (or None -> zeros); weight: (C, K, 1).
+    Returns the output (B, L, C) bf16, or None when the kernel does not apply.
+    """
+    B, L, C = x.shape
+    K = kernel_size
+    KN = K - 1
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or weight.dtype != mx.bfloat16
+        or L < 1
+        or B < 1
+    ):
+        return None
+    if weight.shape != (C, K, 1):
+        return None
+    if state is None:
+        state = mx.zeros((B, KN, C), dtype=mx.bfloat16)
+    elif state.shape != (B, KN, C) or state.dtype != mx.bfloat16:
+        return None
+    sqrtK = math.sqrt(K + 1) if sqrt_k_plus_1 is None else sqrt_k_plus_1
+    weight_flat = mx.contiguous(weight.reshape(C, K))
+    params = mx.array([C, K, L, B], dtype=mx.int32)
+    return _short_conv_kernel(
+        inputs=[
+            mx.contiguous(x),
+            mx.contiguous(state),
+            mx.contiguous(weight_flat),
+            params,
+            scalar(sqrtK),
+        ],
+        grid=(C, L, B),
+        threadgroup=(1, 1, 1),
+        output_shapes=[(B, L, C)],
+        output_dtypes=[mx.bfloat16],
+    )[0]

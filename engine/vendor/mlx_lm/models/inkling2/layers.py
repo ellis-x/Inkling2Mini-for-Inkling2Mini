@@ -16,6 +16,7 @@ from mlx_lm.models.inkling2.kernels import (
     depth_attention,
     relative_attention,
     prepare_attention_heads,
+    short_conv,
 )
 
 __all__ = [
@@ -136,6 +137,16 @@ class ShortConvolution(nn.Module):
         conv_mask: mx.array | None,
     ) -> tuple[mx.array, mx.array]:
         K = self.kernel_size
+        if conv_mask is None:
+            fused = short_conv(
+                hidden_states, conv_state, self.conv1d.weight, kernel_size=K
+            )
+            if fused is not None:
+                # Keep the original (out, window) contract so the caller's
+                # state extraction stays identical.
+                window = _conv_input(hidden_states, conv_state, None, K)
+                return fused, window
+        # Fallback: exact mlx_lm semantics.
         residual = hidden_states.astype(mx.float32)
         window = _conv_input(hidden_states, conv_state, conv_mask, K)
         # As the reference, the conv runs in the weight dtype.
