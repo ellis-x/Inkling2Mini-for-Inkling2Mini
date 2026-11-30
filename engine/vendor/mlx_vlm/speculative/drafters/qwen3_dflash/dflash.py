@@ -112,17 +112,28 @@ class DFlashAttention(nn.Module):
         ctx_keys = rope(ctx_keys, offset=cache.offset)
         prop_keys = rope(prop_keys, offset=cache.offset + S)
         keys, values = cache.update_and_fetch(ctx_keys, ctx_values)
+        ctx_len = keys.shape[2]
         keys = mx.concatenate([keys, prop_keys], axis=2)
         values = mx.concatenate([values, prop_values], axis=2)
         mask = (
             create_causal_mask(
                 L,
-                offset=keys.shape[2] - L,
+                offset=ctx_len,
                 window_size=self.sliding_window,
             )
             if self.is_causal
             else None
         )
+        if self.is_sliding:
+            # Sliding layers get an explicit context|block mask even when the
+            # draft block is non-causal (matches the reference implementation).
+            query = ctx_len + mx.arange(L)[:, None]
+            key = mx.arange(ctx_len + L)[None]
+            context = (key < ctx_len) & (query - key < self.sliding_window)
+            block = key >= ctx_len
+            if self.is_causal:
+                block = block & (key <= query)
+            mask = context | block
         o = mx.fast.scaled_dot_product_attention(
             queries,
             keys,

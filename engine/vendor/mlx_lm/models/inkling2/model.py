@@ -8,7 +8,8 @@ from mlx.nn.layers.distributed import shard_linear
 
 from mlx_lm.layers.common import splice
 from mlx_lm.layers.distributed import PipelineMixin, gather_last_axis
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
+from mlx_vlm.models.cache import CacheList, KVCache, RotatingKVCache
+from mlx_vlm.models.cache import ArraysCache as _ArraysCache
 from mlx_lm.models.inkling2 import checkpoint
 from mlx_lm.models.inkling2.config import ModelArgs, TextArgs
 from mlx_lm.models.inkling2.layers import (
@@ -102,11 +103,91 @@ class TextModel(PipelineMixin, nn.Module):
             )
         return run(self.layers[core.stop :], hidden_states, block_states)
 
+
+    def _run_loop_captured(
+        self,
+        hidden_states,
+        cache,
+        conv_mask,
+        capture_layer_ids=None,
+        speculative_verify=False,
+    ):
+        """Flat-loop variant of ``_run_loop`` recording partial blocks at
+        requested visits. Same ops and order as ``_run_loop``.
+
+        ``captures[i]`` holds the partial block ENTERING visit ``i``
+        (the residual stream entering the layer), matching the sglang
+        Inkling2 reference implementation; the fully-normalized hidden at
+        the final visit (``len(layer_visits)``).
+        """
+        if capture_layer_ids is not None and (
+            len(capture_layer_ids) != len(set(capture_layer_ids))
+            or any(
+                type(i) is not int or not 0 <= i <= len(self.layer_visits)
+                for i in capture_layer_ids
+            )
+        ):
+            raise ValueError("Invalid capture_layer_ids")
+        core = self.args.loop_core
+        passes = self.args.loop_config["num_passes"]
+        num_passes_index = core.stop - core.start
+        requested = set(capture_layer_ids or [])
+        captures = {}
+        caches = iter(cache)
+        x = hidden_states
+        blocks = None
+        bank = None
+        prelude_x = None
+        prelude_blocks = None
+        for visit, layer in enumerate(self.layer_visits):
+            if visit < core.start:
+                index = visit
+            elif visit < core.start + num_passes_index * passes:
+                index = core.start + (visit - core.start) % num_passes_index
+            else:
+                index = visit
+            if index == core.start and (visit - core.start) % num_passes_index == 0:
+                # First core visit of a pass.
+                if visit == core.start:
+                    # Pass 0: save the prelude state for later passes.
+                    prelude_x, prelude_blocks = x, blocks
+                    bank = None
+                else:
+                    # Later passes: rewind to the prelude state and rebuild the
+                    # message bank, exactly as ``_run_loop`` does.
+                    bank = (
+                        blocks[prelude_blocks.shape[0] + 1 :],
+                        unweighted_rms_norm(x.astype(mx.float32)),
+                    )
+                    x, blocks = prelude_x, prelude_blocks
+            if visit in requested:
+                captures[visit] = x
+            messages = None
+            if bank is not None and index < core.stop:
+                messages = self.message_input(
+                    bank, (visit - core.start) % num_passes_index
+                )
+            x, blocks = layer(
+                x,
+                blocks,
+                cache=next(caches),
+                conv_mask=conv_mask,
+                messages=messages,
+            )
+        h = self.final_input(blocks, unweighted_rms_norm(x.astype(mx.float32)))[..., 0, :]
+        normalized = self.norm(h).astype(x.dtype)
+        if len(self.layer_visits) in requested:
+            captures[len(self.layer_visits)] = normalized
+        return h, captures, normalized
+
     def __call__(
         self,
         inputs: mx.array,
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
+        skip_final_norm: bool = False,
+        capture_layer_ids: list[int] | None = None,
+        speculative_verify: bool = False,
     ) -> mx.array:
         if input_embeddings is None:
             input_embeddings = self.embed(inputs)
@@ -127,6 +208,18 @@ class TextModel(PipelineMixin, nn.Module):
             states = mx.zeros((num_blocks + 1, *hidden_states.shape), mx.float32)
             states = mx.distributed.recv_like(states, rank + 1)
             hidden_states, block_states = states[0].astype(dtype), states[1:]
+
+        if capture_layer_ids is not None or speculative_verify:
+            if size != 1:
+                raise ValueError("capture_layer_ids requires single-rank execution")
+            h, captures, normalized = self._run_loop_captured(
+                hidden_states,
+                cache,
+                conv_mask,
+                capture_layer_ids,
+                speculative_verify,
+            )
+            return h, captures
 
         if self.args.loop_config is None:
             for layer, c in zip(layers, cache):
@@ -151,7 +244,8 @@ class TextModel(PipelineMixin, nn.Module):
         else:
             normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
             hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
-            hidden_states = self.norm(hidden_states).astype(dtype)
+            if not skip_final_norm:
+                hidden_states = self.norm(hidden_states).astype(dtype)
 
         if size > 1:
             batch = hidden_states.shape[0]
@@ -332,7 +426,7 @@ class Model(nn.Module):
                     if isinstance(layer, SlidingDecoderLayer)
                     else KVCache()
                 ),
-                ArraysCache(4),
+                _ArraysCache(4),
             )
             for layer in self.model.language_model.layer_visits
         ]

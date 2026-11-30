@@ -811,8 +811,12 @@ class DecoderLayer(nn.Module):
 
         if conv is not None:
             n = self.post_mlp_convolution.kernel_size - 1
-            for i, window in enumerate(conv_states):
-                conv[i] = _conv_state(window, conv.lengths, n)
+            if conv.is_speculating:
+                for i, window in enumerate(conv_states):
+                    conv.update_window(i, window, n)
+            else:
+                for i, window in enumerate(conv_states):
+                    conv[i] = _conv_state(window, conv.lengths, n)
             conv.advance(block_residual.shape[1])
         hidden_states = residual + hidden_states.astype(mx.float32)
         return hidden_states.astype(dtype), block_states

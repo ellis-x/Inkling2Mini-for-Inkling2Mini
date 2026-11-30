@@ -15,6 +15,9 @@ def _target_metadata(target_model):
         target_config = getattr(language_model, "args", None)
     inner = getattr(language_model, "model", language_model)
     layers = getattr(inner, "layers", None)
+    visits = _config_value(target_config, "num_layer_visits")
+    if isinstance(visits, int) and visits > 0:
+        layers = list(range(visits))
     return language_model, target_config, layers
 
 
@@ -37,7 +40,7 @@ def validate_dflash_target(config, target_model, algorithm: str) -> None:
             f"{algorithm} target layer-count mismatch: "
             f"draft={config.num_target_layers}, target={layer_count}."
         )
-    if layer_count is None or any(i >= layer_count for i in config.target_layer_ids):
+    if layer_count is None or any(i > layer_count for i in config.target_layer_ids):
         raise ValueError(f"{algorithm} target layer indices exceed the target depth.")
     vocab_size = _config_value(target_config, "vocab_size")
     if vocab_size != config.vocab_size:

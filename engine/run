@@ -40,8 +40,68 @@ def main():
     model.eval()
 
     _flat_ok = os.environ.get("ENGINE_FLAT", "1") != "0"
+    _draft_engine = os.environ.get("ENGINE_DRAFT", "").strip().lower()
+
+    _spec = None
+    if _draft_engine == "dflash2":
+        try:
+            from mlx_vlm.speculative.drafters import load_drafter
+            _draft, _kind = load_drafter(Path("/Users/Shared/inkling2/dflash2"))
+            from dflash2 import DFlash2Target
+            _facade = DFlash2Target(model)
+            _draft.valid_vocab_size = model.args.text.unpadded_vocab_size
+            _spec = {
+                "facade": _facade,
+                "draft": _draft,
+                "target_layer_ids": list(_draft.config.target_layer_ids),
+            }
+        except Exception as exc:
+            print(f"dflash2 unavailable (fallback to plain): {exc}",
+                  file=sys.stderr, flush=True)
+            _spec = None
+            _draft_engine = ""
 
     print(json.dumps({"ready": True}), flush=True)
+
+    def run_generate_spec(prompt, max_new_tokens, eos):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        out = _spec["facade"](
+            tokens,
+            cache=cache,
+            capture_layer_ids=_spec["target_layer_ids"],
+            logits_last=True,
+        )
+        mx.eval(out.logits)
+        bonus = int(mx.argmax(out.logits[0, -1]).item())
+        hidden = mx.concatenate(out.hidden_states, axis=-1)
+        mx.eval(hidden)
+        emitted = 0
+        if bonus != eos:
+            print(json.dumps({"t": bonus}), flush=True)
+            emitted = 1
+        if bonus != eos and emitted < max_new_tokens:
+            from mlx_vlm.speculative.dflash import _dflash_rounds
+            sampler = lambda logits: mx.argmax(logits, axis=-1)
+            gen = _dflash_rounds(
+                _spec["facade"],
+                _spec["draft"],
+                cache,
+                hidden,
+                first_bonus=bonus,
+                max_tokens=max_new_tokens,
+                sampler=sampler,
+                greedy_sampling=True,
+                token_dtype=mx.int32,
+            )
+            for tok, _ in gen:
+                if tok == eos:
+                    break
+                print(json.dumps({"t": tok}), flush=True)
+                emitted += 1
+                if emitted >= max_new_tokens:
+                    break
+        print(json.dumps({"done": True}), flush=True)
 
     def last_row_logits(tokens, cache):
         hidden = model.model.language_model(tokens, cache=cache)
@@ -138,7 +198,10 @@ def main():
         op = req["op"]
         try:
             if op == "generate":
-                run_generate(req["tokens"], req.get("max_new_tokens", 128), req.get("eos", 200006))
+                if _spec is not None:
+                    run_generate_spec(req["tokens"], req.get("max_new_tokens", 128), req.get("eos", 200006))
+                else:
+                    run_generate(req["tokens"], req.get("max_new_tokens", 128), req.get("eos", 200006))
             elif op == "choice_logprobs":
                 run_choice_logprobs(req["tokens"], req["candidates"])
             elif op == "logprobs":
