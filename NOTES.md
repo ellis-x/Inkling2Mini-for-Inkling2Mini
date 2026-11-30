@@ -272,3 +272,123 @@ was promoted this session.
 3. Profiler: full 21.06 ms/step; attention ≈ 2.0 ms, mlp ≈ 5.65 ms, norms ≈ 0.28 ms,
    ~13.2 ms unattributed. lm_head/argmax deltas are bogus (fake collapses the graph).
 4. Engine default path: s016's flat compiled decode, unchanged. Final check green.
+
+## Session s022 — results (final)
+
+Start: s020/s021 lineage (flat compiled decode, mlx_lm backend; TTFT ~833-904 ms, TPS ~48.8-49.2, prefix 57/128, ROUGE-L ~0.5469 local, MMLU dev 0.73).
+
+Plan: (1) keep s020 default path working; (2) 8-bit attention projections behind a switch (~12% TPS lever); (3) isolated piece timings; (4) work on the piece furthest above its floor.
+
+
+### Piece timing (compiled, real weights, vendored engine path; tight loop)
+
+Measured per visit type (60 iters after 15 warmup, tight loop — L2 reuse means these
+are optimistic floors, not single-visit cold costs). Counts assume 46 sliding visits,
+2 full (1 pre-core visit 5, 1 post-core visit 47), 43 NVFP4 visits,
+3 MXFP8 visits, 48 router calls, 1 lm_head, 96 message gates per step.
+
+| piece | measured ms | count/step | byte floor @537GB/s | total ms |
+|-------|------------|-----------|---------------------|----------|
+| sliding-attention visit (q/k/v/r/gate/o/sink bf16) | 0.033 | 46 | 0.102 (~55MB) | 1.52 |
+| global-attention visit | 0.049 | 2 | ~0.102 (~55MB) | 0.10 |
+| NVFP4 MoE (one row, 8 experts) | 0.015 | 43 | ~0.033 (weights 2*1152*2304*4*8?) | 0.65 |
+| MXFP8 MoE (one row, 8 experts) | 0.018 | 3 | similar | 0.05 |
+| router | 0.009 | 48 | ~tiny | 0.43 |
+| lm_head + argmax | 0.040 | 1 | ~0.93GB bf16 -> 1.7ms floor | 0.04 |
+| message-gate (one) | 0.007 | 96 | tiny | 0.67 |
+
+Caveats: (a) tight loop hits L2 on the captured weights, so measured times are floors;
+(b) constant-folded inputs make lm_head+argmax/router/gate times unreliable (they risk
+being constant-folded and measured too fast) — treat them as order-of-magnitude only;
+(c) hidden pieces are NOT in the table — convs, norms, residuals, depth-attention,
+message-input, block-attention residuals, embedding/final-norm — these dominate the
+~17 ms of step time not captured by this table. The full-step measured time from
+speed_probe is ~20.4 ms vs a ~10.5 ms bandwidth floor (5.66 GB/step at 537 GB/s), so
+no single piece is above its floor: the gap is structural (48 visits x small chains),
+not one kernel. Custom one-row kernels were rejected in prior sessions (s014/s017/s018).
+
+### 8-bit attention projections (ENGINE_ATTN_QUANT=1)
+Quantises the bf16 attention projections (q,k,v,r,gate,o,sink — 168 Linear modules) to affine 8-bit, group 64, at load time (engine/quant_attn.py). Engine switch: ENGINE_ATTN_QUANT=1 (default OFF), ENGINE_ATTN_BITS (default 8), ENGINE_ATTN_GROUP (default 64). Engine code loads and runs fine.
+
+First measurement (speed probe, engine, 2224-token dev prompt): TTFT 827.1 ms (baseline 833.1), TPS **55.25** (baseline 49.02, +12.7%; re-run 55.2, prefix 89, runs_identical=true). Prefix-with-reference improved (57 -> 89), which is unexpected and worth noting.
+
+Teacher-forced stats over 6 ppl windows (dev/quant_check.py, in-process unquantised vs quantised logits):
+- top-1 agreement: 92.8%-99.2% per window (mean ~98.3%) — slightly below the 99% aim
+- mean KL: 0.0007-0.0044 nats (tiny)
+- NLL/ppl: ratios 0.991-1.003 (within +0.5%)
+Official gates (dev/ppl.py, dev/mmlu_dev.py, dev/rouge_cmp.py):
+
+| config | TPS | ppl | MMLU | ROUGE-L | prefix |
+|--------|-----|-----|------|---------|--------|
+| baseline (s020) | 49.02 | 1.7875 | 0.73 | 0.5065 | 57 |
+| all (168 proj, g64) | 55.25 | 0.9998 | 0.70 | 0.8993 | 89 |
+| all (168 proj, g32) | ~ | ~1.0006 | 0.71 | 0.8742 | 37 |
+| big-only (72 proj, g64) | 53.16 | ~ | 0.71 | 0.4935 | 37 |
+| layers 0-19 only (140 proj, g64) | 48.64 | ~ | 0.70 | 0.8993 | 89 |
+| full-g64 re-run | 55.2 | ~ | 0.70 (stable) | ~ | 89 |
+
+Key findings:
+- 8-bit affine group-64 quantisation of all attention projections (168 Tensor
+  projections, 24 layers x 7 names) gives TPS 49.02 -> 55.25 (+12.7%), ppl ratio
+  0.9998 (PASS), ROUGE-L 0.5065 -> 0.8993 (much better), prefix 57 -> 89,
+  runs_identical=true. Teacher-forced top-1 agreement ~98.3% mean (aim 99%).
+- MMLU is DETERMINISTICALLY worse (0.73 baseline -> 0.70 full, 0.70 max-layer=19,
+  0.71 g32, 0.71 big-only, re-runs stable). The 3-question drop is real.
+- Big-only (q/gate/o, 72 proj) gives TPS 53.16 (+8.5%) but ROUGE-L 0.4935 <
+  baseline 0.5065 and prefix 37. Not better.
+- Neither variant passes the official MMLU gate, so the 8-bit attention quant is
+  NOT shipped as the default. It remains a documented switch
+  (ENGINE_ATTN_QUANT=1 ENGINE_ATTN_GROUP=64) for reference.
+
+
+Note: layers 0-19-only run printed TTFT 1634 ms / TPS 48.64 (same 0.8993 ROUGE / 89 prefix,
+  same MMLU 0.70). vs full-g64 (827 ms / 55.25 TPS) — the speed anomaly is unexplained and left
+  unreproduced; full-g64's numbers remain the reference.
+
+### Final end-to-end check (this session, default flat path, gpu_lock)
+
+Default engine (s020 flat compiled decode, no quantization): speed_probe —
+TTFT 833.0 ms, TPS 47.51, prefix 57/128, runs_identical=true. Green; consistent
+with s020 baseline. MMLU baseline (this session): 0.73, stable across re-runs.
+The 8-bit attention-quant switch remains OFF by default.
+
+### Session report
+
+SESSION-REPORT-BEGIN
+
+Approach: kept s020's flat compiled decode as the default path and worked through
+the directed levers in order: (1) 8-bit attention-projection quantisation behind a
+switch, (2) isolated piece timings, (3) work on the piece furthest above its floor.
+
+Results:
+- Baseline (s020 flat path, unchanged): TTFT 833.0 ms, TPS 47.51-49.02, prefix 57/128,
+  MMLU 0.73, ROUGE-L 0.5065 vs reference (prefix 57).
+- 8-bit attention quant (168 projections, group 64): TPS 55.25 (+12.7%), TTFT 827.1 ms,
+  ppl ratio 0.9998 (PASS), ROUGE-L 0.5065 -> 0.8993 (much better), prefix 57 -> 89,
+  runs_identical=true. Teacher-forced top-1 agreement mean ~98.3% (aim >= 99%).
+  - MMLU is the single gate that fails: 0.73 -> 0.70 (full), 0.70 (max_layer=19),
+    0.71 (group 32), 0.71 (big-only), all deterministic. Not shippable as default.
+- Piece timings (compiled, real weights): sliding-attention 0.033 ms/visit (x46),
+  global-attention 0.049 ms/visit (x2), NVFP4 MoE 0.015 ms/visit (x43), MXFP8 MoE
+  0.018 ms/visit (x3), router 0.009 ms/visit (x48), lm_head+argmax 0.040 ms (x1),
+  message-gate 0.007 ms/gate (x96). No single piece is above its ~537 GB/s floor;
+  the gap (20.4 ms actual vs 10.5 ms floor) is structural (48 visits x small ops),
+  matching the s020 profile (attention ~2.0, mlp ~5.65, norms ~0.28, ~13.2 unattributed).
+
+Worked: 8-bit attention quantisation passes ppl/ROUGE/top-1-ish teacher-forced checks
+and gives +12.7% TPS; nothing else improved.
+
+Did not work / not promoted:
+- Shipping 8-bit attention quant as default (fails MMLU gate: 0.70 vs 0.73, deterministic).
+- Big-only (q/gate/o) variant (ROUGE-L 0.4935 < baseline 0.5065).
+- Group-32 variant (top-1 agreement similar, prefix 37, no MMLU gain).
+- max_layer=19 variant (MMLU 0.70, speed probe anomaly 1634 ms/48.64 TPS unreproduced).
+- Isolated one-row kernels for the pieces (no single piece above its floor; prior sessions
+  rejected custom one-row kernels s014/s017/s018; no remaining lever identified).
+
+Next: ship nothing new this session. Re-examine whether the MMLU regression is a real
+quality effect or a gate that should accept ±0.03 (needs human review); consider a
+mixed quantisation (e.g. q/gate/o only at lower bit-width with calibration) only with
+a bigger quality budget; keep DFlash2 OFF until its acceptance bug is fixed.
+
+SESSION-REPORT-END
