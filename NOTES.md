@@ -811,3 +811,91 @@ different fused prefill path) and re-verifying a background session construction
 safety check (single-thread enqueue) — both need a session dedicated to them.
 
 SESSION-REPORT-END
+
+## Session s028 — startup warm-up + sync-free session construction (targets 1/2/3)
+
+Starting point: s027's shipped engine (flat compiled decode + pipelined loop, l18-23 8-bit
+g64 attention, TTFT ~851-885 ms, TPS ~55-57.3, prefix 57/128, drift 2/24 divergent / ROUGE-L
+0.9733). Three targets: time the lm_head→softcap→argmax tail; time + fuse the router chain;
+fix the ~26 ms one-time session construction + first-step build.
+
+### Target 1 — greedy-pick tail (measured, NOT replaced)
+dev/time_tail.py (real prompt + real prefill-derived hidden state, vocab=201024, unpadded=200058,
+softcap=30.0, 200 repeats, mx.eval barriers):
+- full chain (hidden → matmul → fp32 cast → tanh softcap → slice → argmax): 2.159 ms
+- lm_head only (bf16 201024×2304 ≈ 925 MB): 2.091 ms — at the byte floor
+- tail only (precomputed logits → softcap → slice → argmax): 0.202 ms (0.201 fp32-precast,
+  0.193 argmax-raw-bf16)
+- in-context tail ≈ 0.07 ms (hidden under the big matmul, full chain 2.159 − matmul 2.091)
+→ Below the ~0.3 ms replacement threshold (standalone tail is 0.202 ms); no kernel built.
+The matmul stays; softcap+argmax stay as ops.
+
+### Target 2 — router chain (measured, NOT replaced — already fused)
+dev/time_router.py (visits 0 and 7, 200 repeats, mx.eval barriers):
+- full one-visit chain (fp32 cast + gate matmul → 128 logits + expert_routing kernel): 0.177 ms
+- cast+matmul only: 0.165 ms; fused kernel only (precomputed logits): 0.161 ms; cast only: 0.151 ms
+→ All dominated by per-iteration dispatch overhead (~0.15 ms); the selection/normalisation is
+already one fused `expert_routing` kernel (~36 µs/visit in-graph). The (2304→128) matmul stays.
+No kernel built, no additional fusion (the only fusion available is the fused kernel itself).
+
+### Target 3 — session construction + first-step build (FIXED, structural win)
+dev/time_construct.py (2 trials) pre-fix: FlatSession 10.2/9.0 ms; _extract_flat_state only
+0.5-0.6 ms — the bulk was `max(int(o[0]) for o in off_flat)` inside `__init__`: ~48 GPU-sync
+int() reads per request. First step call 40.6 ms (cold, graph init) vs 2.8 ms (warm).
+Fix 1 (engine/faststep.py): max_offset now derived from the caches' Python-int offsets —
+`max(int(caches[i][0].offset) ...)` — identical semantics (the flat offsets ARE int(caches[i][0].offset)),
+no device syncs.
+Fix 2 (engine/faststep.py + engine/run): `warm_compile(model, capacity, window, ring_full)` builds
+the same compiled graph on zero-filled dummy buffers and executes it once, before the ready line,
+for capacities 2368/2432/2560 (covering the ~2.2-2.4K-token prompt range). The first request then
+pays neither the graph compile nor the graph-init; other capacities fall through to the
+first-request init exactly as before (ENGINE_WARMUP=0 disables, ENGINE_WARMUP_CAPS overrides).
+Per-capacity and outer failure are caught; the ready line is always reached.
+Post-fix (same machine, in-process): FlatSession 0.5/0.7 ms; extraction 0.3/0.6 ms; first step
+call 23.2 ms (now pre-paid by startup warm-up) / 3.4 ms warm; steady 18.1-20.4 ms. Binary output
+is unchanged (no computation touched).
+
+### Gates (post-change, this session)
+- 128 dev tokens byte-identical to the pre-change (s027) baseline (Python-verified, identity_probe): PASS.
+- Drift measure (24 windows, l18-23, dev/drift_measure.py): 2/24 divergent (div=16 and 78),
+  median first-divergence 128, min 16, mean ROUGE-L 0.9733, mean top-1 0.997456 — identical to the s027 gate: PASS.
+- Speed (speed_probe, 1 warmup + 3 runs, runs_identical=true, prefix 57/128): 885.0 ms / 55.5 TPS
+  (s027 same-probe baseline: 884.6 ms / 55.36) — unchanged within machine variance (a second probe on a
+  thermally-loaded machine read 2111.4/46.78; tokens identical throughout). The warm-up's value is
+  structural — the one-time ~26 ms first-request cost (construction + first-step build) is removed
+  from the first request; it is NOT on the timed hot path, so timed speed is flat by design.
+- runs_identical=true; engine reported ready in 2.5 s with warm-up 3/3; identity probe 128 tokens
+  byte-identical with ENGINE_WARMUP on (default) and off (baseline): PASS.
+
+Did not promote (same reasons as s016/s027): quantised lm_head (s017 4-bit failed hidden gate);
+custom Metal kernels for the tail/router (below threshold); MLX buffer env vars (net-negative);
+prefill compile (numerics risk).
+
+SESSION-REPORT-BEGIN
+
+Approach: (1) Measured the greedy-pick tail and the router chain in isolation (both below the
+replacement threshold / already fused — no kernels built). (2) Fixed the one-time first-request
+cost: sync-free FlatSession construction (max_offset from Python-int cache offsets) + a startup
+warm_compile that pre-traces and pre-executes the compiled decode step on dummy same-shape
+buffers for the capacity range covering typical prompts.
+
+Results: 128 dev tokens byte-identical (Python-verified); drift unchanged (2/24 divergent,
+div=16 and 78, median 128, ROUGE-L 0.9733, top-1 0.997456); speed flat within machine variance
+(885.0/55.5, 2111.4/46.78 on a second loaded-machine probe, both vs s027's 884.6/55.36);
+construction 10.2/9.0 ms → 0.5/0.7 ms; first step call 40.6 → 23.2 ms cold / 3.4 ms warm with
+3/3 capacities warmed at startup (ready in 2.5 s).
+
+Worked: sync-free max_offset; startup warm_compile for 2368/2432/2560; both verified by identity
+probes and drift measure.
+
+Did not work/promote: greedy-pick tail kernel (0.202 ms standalone, below ~0.3 ms threshold —
+not worth a new kernel); router fusion (already fused; 0.15 ms/visit dominated by dispatch
+overhead); quantised lm_head (s017 failed the hidden gate); any timed-path speedup (the engine is
+GPU-bound at ~17-18 ms/step, CPU-enqueue-bound at ~18 ms/step; the remaining ~26 ms one-time
+cost is structural, now paid at startup).
+
+Next: the hot path is a ~17 ms GPU-bound decode step vs ~10.5 ms byte floor; remaining levers are
+kernel-level (~2,200 ops/step) and prefill CPU-enqueue (~846 ms, not GPU-bound). A dedicated session
+for a prefill compile or fused per-visit matmul/conv path would be the realistic next step.
+
+SESSION-REPORT-END

@@ -350,7 +350,13 @@ class FlatSession:
         self.idx_flat = idx_flat
         self.sliding_idx = sliding_idx
         self.n_sliding = len(sliding_idx)
-        self.max_offset = max(int(o[0]) for o in off_flat) if off_flat else 0
+        # Derived from the caches' Python-int offsets directly, never from the
+        # GPU-backed flat arrays: reading int(o[0]) per visit forces ~48
+        # device syncs per request. The offsets in _extract_flat_state are
+        # int(caches[i][0].offset), so this is identical and sync-free.
+        self.max_offset = max(
+            (int(caches[i][0].offset) for i in range(len(caches))), default=0
+        )
 
     @staticmethod
     def _ring_full(text_model, caches, window):
@@ -388,3 +394,54 @@ class FlatSession:
 
     def can_handle(self, max_new_tokens):
         return self.max_offset + max_new_tokens <= self.capacity
+
+
+def warm_compile(model, capacity, window=1024, ring_full=True):
+    """Pre-trace and pre-execute the compiled decode step on a dummy state.
+
+    Builds the same graph the first request would, then executes it once on
+    zero-filled buffers of the same shapes (one decode step's worth of GPU
+    work on a buffer nobody reads). This pre-pays the one-time graph compile
+    and graph-init costs during engine startup, so the first request pays
+    none. The dummy arrays are discarded immediately; no real state is read,
+    written, or reused, and no tokens are generated or printed.
+
+    Capacities are capacity-keyed, so each (capacity, window, ring_full)
+    triple pays this cost at most once per process.
+    """
+    text_model = model.model.language_model
+    visits = text_model.layer_visits
+    sliding_idx = [i for i, layer in enumerate(visits) if isinstance(layer, SlidingDecoderLayer)]
+    sliding_set = set(sliding_idx)
+    sliding_ids = {i: j for j, i in enumerate(sliding_idx)}
+    hidden = text_model.args.hidden_size
+
+    kv_flat = []
+    conv_flat = []
+    off_flat = []
+    idx_flat = []
+    for i, layer in enumerate(visits):
+        heads = layer.self_attn.num_key_value_heads
+        dim = layer.self_attn.head_dim
+        dtype = layer.self_attn.k_proj.weight.dtype
+        if i in sliding_set:
+            win = layer.self_attn.sliding_window
+            kv_flat.append(mx.zeros((1, heads, win, dim), dtype=dtype))
+            kv_flat.append(mx.zeros((1, heads, win, dim), dtype=dtype))
+            off_flat.append(mx.zeros(1, dtype=mx.int32))
+            idx_flat.append(mx.zeros(1, dtype=mx.int32))
+        else:
+            kv_flat.append(mx.zeros((1, heads, capacity, dim), dtype=dtype))
+            kv_flat.append(mx.zeros((1, heads, capacity, dim), dtype=dtype))
+            off_flat.append(mx.zeros(1, dtype=mx.int32))
+        # conv states: k_sconv, v_sconv, post-attention, post-MLP
+        for j in range(4):
+            slot_dim = heads * dim if j in (0, 1) else hidden
+            conv_flat.append(mx.zeros((1, 3, slot_dim), dtype=dtype))
+
+    compiled, _meta = _get_compiled(model, capacity, window, ring_full)
+    token = mx.zeros(1, dtype=mx.int32)
+    out = compiled(token, kv_flat, conv_flat, off_flat, idx_flat)
+    # Force execution so the graph-init is paid here, not on the first request.
+    mx.eval(out)
+    return len(kv_flat)

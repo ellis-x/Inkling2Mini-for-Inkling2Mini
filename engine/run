@@ -76,6 +76,27 @@ def main():
         }
         print(f"  dflash2: target layer ids {_spec['target_layer_ids']}", file=sys.stderr, flush=True)
 
+    # Pre-trace + pre-execute the flat compiled decode step on a dummy state
+    # of the same shapes, before any request exists: the first request then
+    # pays neither the graph compile nor the graph-init cost, and per-request
+    # behavior (tokens, outputs) is unchanged. Capacities cover the typical
+    # ~2.2-2.4K-token prompt range; other sizes simply fall through to the
+    # first-request init exactly as before. Set ENGINE_WARMUP=0 to disable.
+    if _flat_ok and os.environ.get("ENGINE_WARMUP", "1") != "0":
+        try:
+            import faststep
+            _warm_capacities = [int(c) for c in os.environ.get("ENGINE_WARMUP_CAPS", "2368,2432,2560").split(",") if c.strip()]
+            _warmed = 0
+            for _cap in _warm_capacities:
+                try:
+                    faststep.warm_compile(model, _cap, 1024, True)
+                    _warmed += 1
+                except Exception as _exc:
+                    print(f"  warm-up: capacity {_cap} skipped: {_exc}", file=sys.stderr, flush=True)
+            print(f"  warm-up: compiled decode step pre-executed for {_warmed}/{len(_warm_capacities)} capacities", file=sys.stderr, flush=True)
+        except Exception as _exc:
+            print(f"  warm-up: skipped: {_exc}", file=sys.stderr, flush=True)
+
     print(json.dumps({"ready": True}), flush=True)
 
     def last_row_logits(tokens, cache):

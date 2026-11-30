@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s027
+# Inkling 2 Mini for Inkling 2 Mini · s028
 
-This branch is version **s027** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s028** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** The first-token fix
-- **Started from:** s026 (branch `s026`)
-- **Score vs llama.cpp:** 1.494×  ← the best engine
+- **What this session did:** Warm-up compile: no change
+- **Started from:** s027 (branch `s027`)
+- **Score vs llama.cpp:** 1.479×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 
