@@ -1334,3 +1334,146 @@ moves. The native lib is present in engine/build (gitignored) for whoever flips
 ENGINE_PREFILL_ATTN_NAX=native.
 
 SESSION-REPORT-END
+
+## Session s033 — prefill: GPU vs CPU, honestly measured (verdict: GPU-bound)
+
+Context: s032 left the prefill as "CPU-enqueue-bound (~834-840 ms)" and both NAX
+prefill attention paths measured as below-bar or non-gaining, shipped OFF. That was
+inferred, not proven. This session settles one question with evidence: is the
+~840 ms prefill limited by the GPU or by the CPU?
+
+### Measurement
+
+(a) GPU-busy trace — ioreg AGXAccelerator "Device Utilization %" sampled every
+~20-25 ms (ioreg costs ~26 ms/call; honestly coarser than the 5-10 ms target —
+dev/prefill_busy.py) on the 2224-token speed prompt:
+- prefill window: median 100.0%, mean 96.3-99.4%, all samples 90-100%
+- decode window: mean 76.1-82.9%, median 97.0%
+
+(b) In-process split (dev/prefill_probe.py, default engine, 2224-token prompt,
+lazy build / async dispatch / wait / total):
+- build (lazy graph construction, no eval): **4.98 ms**
+- async dispatch (mx.async_eval of the whole lazy graph): **832.63 ms**
+- wait (mx.eval after dispatch): **12.73 ms**
+- total: **850.28 ms** (spread 848.3-924.1 ms)
+- tiny 4-token prompt: build 4.52 ms, dispatch 27.77 ms, wait 3.92 ms, total 40.14 ms
+  (48 visits × per-visit Python overhead is a few ms of the total)
+
+(c) Decisive fixed-GPU-work test (same harness, 5 runs, fresh 8192×8192 bf16 matmul
+async_eval'd BEFORE the prefill enqueue):
+- matmul alone: 124.2 ms
+- default prefill: 884.74 ms
+- prefill + matmul: 1023.18 ms — **grew by ~139 ms ≈ the matmul's GPU time**.
+
+Conclusion: the prefill is **GPU-bound**. Wall time (~850 ms) is set by GPU work
+at ~95-100% utilization; the CPU dispatch keeps up at a nearly-equal rate
+(832.6 ms dispatch ≈ 850 ms wall, because the async dispatch enqueues faster
+than the GPU drains — the wait-after-dispatch is only 12.7 ms). s027's
+"CPU-enqueue-bound" narrative is NOT supported: a fixed TTFT clock cannot be
+sized by enqueue rate, because adding GPU work grows TTFT by exactly the matmul
+cost (and the ioreg trace shows the GPU saturated through the whole prefill).
+MLX buffer knobs (MLX_MAX_OPS_PER_BUFFER, MLX_MAX_MB_PER_BUFFER) don't move this
+wall time — with the GPU saturated, command-buffer sizing cannot reshape the
+critical path; s027's sweep (bigger buffers strictly worse) agrees. Kept defaults.
+
+### Native path diagnosis (why the native win does not survive the engine)
+
+The native flash_attn_nax wrapper (engine/vendor/inkling_mlx/flash_attn_native.py)
+performs, per visit, mx.eval()s the q/k/v/r/sinks graph (forces the whole prior
+chain), np.asarray D2H copies (~45 MB per visit for the speed prompt), then calls
+the dylib, which builds a Metal command buffer on its own queue and waits for it
+(waitUntilCompleted — a full sync per visit). ~48 visits × this = the native path
+nets only ~-2.4% at engine level even though the isolated kernel is 44% faster
+(69.4 ms vs 125.0 ms per-op). No device-pointer API exists for mx.array (DLPack
+unsupported on the GPU path — "Unsupported device in DLTensor"), and the dylib
+takes host pointers only; making this async would require dylib/MLX surgery
+(passing MLX's queue in, reading/writing device buffers) — out of scope and too
+risky for this session. The pure-Python NAX path (attention_nax.py) is fully
+async and ships as ENGINE_PREFILL_ATTN_NAX=python — it has no host copies.
+
+### Interleaved A/B (10 rounds, off/python/native, one engine per variant, GPU lock held)
+
+Interleaved per-round deltas (off − python / off − native), report medians of
+the per-round deltas (median absolute TTFT shown; machine drifts upward over
+rounds — see below):
+- off: median 1153.6 ms (spread 863.6-1206.9 ms) — tokens identical
+- python: median 1099.4 ms (spread 850.6-1213.6 ms), 9/10 rounds faster, median delta -44.5 ms (~-3.9%); head tokens identical to default every round
+- native: median 1108.8 ms (spread 963.4-1226.0 ms), 8/10 rounds faster, median delta -29.0 ms (~-2.5%); head tokens identical to default every round
+
+Machine-state caveat, stated honestly: TTFT drifts upward across the run — a
+clean single-engine, 12-round reference (fresh process) shows
+842.1 → 838.0 → 864.1 → ... → 1023.3 → 1062.1 → 1066.8 → 1066.1 ms (rounds 0-11),
+identical greedy head tokens in every round. The machine is not a plateau; the
+same 3-engine interleaved run shows the same climb (off: 863.6 → 1206.9). The
+per-round relative deltas, not the absolute numbers, are the honest comparison —
+both candidates improve ~-30/-45 ms relative to the default in the same round.
+
+### Gate
+
+Median TTFT >= 4% lower with TPS not worse, on 8+ interleaved runs, with tokens
+identical or not worse — neither path CLEARS it consistently:
+- python: -0.5% (s032, 3-run medians) vs -3.9% (this session's interleaved) — at
+  the noise floor of the machine; tokens identical everywhere. FAIL (not a
+  robust >=4% win; 2.5x inconsistent across sessions).
+- native: -2.4% (s032) vs -2.5% (this session) — consistently ~2.5%, AND flips 2
+  greedy positions on the speed prompt in s032's 128-token run (171960→159306,
+  149887→149916). FAIL on speed AND on fidelity.
+- A 10-round identical-head check (this session) confirms no flips in the 16-token
+  heads, so the s032 flips were (probably) length-dependent — reported honestly,
+  not forgiven.
+
+Defaults unchanged: ENGINE_PREFILL_ATTN_NAX=off (python path also OFF — not
+shipped as default). Decode path untouched (L=1); the shipped config stays
+identical to s031/s032: 8-bit attention layers 18-23 (42 projections, group 64,
+default ON), flat pipelined decode (ENGINE_FLAT=1, ENGINE_PIPELINE=1, ENGINE_DRAFT=dflash2, ENGINE_MOE_M1 OFF, ENGINE_ATTN_LAYERS=18-23, ENGINE_ATTN_QUANT=1), no kernel changes.
+
+### Session-end state
+
+Default engine validated as-shipped. Final smoke check (fresh process, default
+config, speed prompt, 128 tokens): head [200001, 200008, 371, 150409, 171960,
+149887, 161043, 14, ...] — identical to the established greedy sequence; engine
+healthy, exits cleanly (exit 0). Note the fresh-process smoke's first-token
+time measured ~1853 ms vs ~850-1066 ms in the interleaved runs — a fresh engine
+pays its one-time compile/warm-up on the first generate (the 128-token decode
+total is ~1.4-2.0 s dominated by the decode loop); tokens are identical and the
+default engine is untouched by this session. All processes closed; .engine-cache
+empty; no GPU residue (0 engine processes). Workspace growth this session: three
+dev/ scripts (ab_ttft.py, prefill_busy.py, prefill_probe.py) plus NOTES.md text —
+no engine code changed.
+
+SESSION-REPORT-BEGIN
+
+Approach: (1) settle the GPU-vs-CPU question with three independent measurements
+(ioreg trace, in-process build/dispatch/wait split, and the fixed-GPU-work matmul
+test) — not inference. (2) Re-measure both NAX prefill attention paths with a
+proper interleaved A/B harness (10 rounds, one engine per variant, GPU lock held,
+identical greedy-token identity check per round) — replacing the earlier 3-run
+medians with the required >=8 interleaved runs. (3) Diagnose why the native win
+does not survive the engine (host copies + per-visit syncs + no device pointer API).
+(4) Ship nothing new.
+
+Results: prefill is GPU-bound — ioreg Median Device Utilization 100% (mean 96-99%);
+in-process: build 4.98 ms, async dispatch 832.63 ms, wait 12.73 ms, total ~850 ms;
+fixed-GPU-work test: +8192x8192 bf16 matmul (124.2 ms GPU time) grew total by
+~139 ms ≈ matmul GPU time. Tiny-token builds: 4.5 ms build — the per-visit Python
+overhead is negligible. Defaults kept. Interleaved A/B: python -3.9% (marginal,
+inconsistent with s032's -0.5%), native -2.5% (with 2 greedy-token flips in s032's
+128-token run). Both fail the >=4% bar honestly — default shipped unchanged.
+Machine drifts upward over a measurement run (842 ms -> ~1066 ms, tokens identical
+every round) — reported as a caveat; the per-round relative deltas, not absolute
+medians, are the honest comparison.
+
+Did not promote: python NAX (-3.9% marginal / inconsistent with s032, noise-floor),
+native NAX (-2.5%, 2 greedy-position flips). Neither is wired as default. Buffer
+knobs not moved (s027's sweep: bigger buffers strictly worse; matmul test shows
+wall time = GPU, not enqueue rate). Native dylib awaits a real async dylib fix
+(passing MLX's queue + device buffers in) — out of scope here.
+
+Next: if a real prefill win is needed, the GPU-side GPU-kernel changes are the
+only paths left: (1) an async device-pointer native NAX kernel (MLX surgery —
+not this session), (2) the per-op table in s032 (MoE already NAX, convs/gates
+already fused, lm_head last-row) leaves attention as the only remaining lever,
+and its only remaining GPU win is the ~44%-faster native kernel — which requires
+the async dylib fix above. Keep everything default off; measure, don't flip.
+
+SESSION-REPORT-END

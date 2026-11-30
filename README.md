@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s032
+# Inkling 2 Mini for Inkling 2 Mini · s033
 
-This branch is version **s032** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s033** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** NAX prefill attention: below the bar
-- **Started from:** s031 (branch `s031`)
-- **Score vs llama.cpp:** 1.481×
+- **What this session did:** Measured: the prefill is GPU-bound
+- **Started from:** s032 (branch `s032`)
+- **Score vs llama.cpp:** 1.469×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 
