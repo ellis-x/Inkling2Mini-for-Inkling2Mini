@@ -1,11 +1,11 @@
 # Inkling 2 Mini for Inkling 2 Mini
 
 Every version of the inference engine from the **Inkling 2 Mini for Inkling 2 Mini** experiment: Inkling 2 Mini,
-running in [InfiniEvolve](https://github.com/InfiniEvolve/InfiniEvolve), writes a task-specific inference engine for
+running in [ELLIS](https://github.com/ellis-x/ELLIS), writes a task-specific inference engine for
 itself, for one workload (read a codebase locally and answer questions about it: small batch, long input, short
 output), against the latest llama.cpp.
 
-**The write-up: https://infinievolve.github.io/post-inkling2-engine.html**
+**The write-up: https://ellis-x.github.io/post-inkling2-engine.html**
 
 Each branch is one session's final engine. A session starts from an earlier one, so each branch is committed on
 top of its parent's branch and `git log <branch>` walks that version's lineage. The best engine is `s027`
