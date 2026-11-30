@@ -14,6 +14,36 @@ from mlx_vlm.models.cache import KVCache, RotatingKVCache, CacheList
 
 _COMPILE_CACHE = {}
 
+
+def fuse_attention_projections(model):
+    """Merge the per-head q/r/gate/sink projections of each attention module
+    into a single fused weight (q, r, gate, sink), installed at runtime.
+
+    Uses the same rows (concatenated weights), so the projections are
+    numerically close to the original separate Linear calls.  The fused path
+    is only taken inside the compiled decode graph when this installed it.
+    """
+    for layer in model.model.language_model.layers:
+        attn = layer.self_attn
+        if attn._fused is not None or not hasattr(attn, "_project"):
+            continue
+        q_dim = attn.q_proj.weight.shape[0]
+        r_dim = attn.r_proj.weight.shape[0]
+        g_dim = attn.gate_proj.weight.shape[0]
+        s_dim = attn.sink_proj.weight.shape[0]
+        weight = mx.concatenate(
+            [attn.q_proj.weight, attn.r_proj.weight, attn.gate_proj.weight, attn.sink_proj.weight],
+            axis=0,
+        )
+        q0 = 0
+        r0 = q0 + q_dim
+        g0 = r0 + r_dim
+        s0 = g0 + g_dim
+        attn._fused = True
+        attn._fused_w = weight
+        attn._fused_layout = (q0, q_dim, r0, r_dim, g0, g_dim, s0, s_dim)
+
+
 def _get_compiled(model, capacity, window):
     key = (id(model), capacity, window)
     hit = _COMPILE_CACHE.get(key)

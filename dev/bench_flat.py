@@ -16,6 +16,11 @@ prompt_tokens = json.loads((ROOT / "dev/speed_prompts.jsonl").read_text().splitl
 model, _ = load_model(Path("/Users/Shared/inkling2/model-stage"))
 model.eval()
 
+import os
+if os.environ.get("ENGINE_USE_FUSION", "0") == "1":
+    from compiled_decode import fuse_attention_projections
+    fuse_attention_projections(model)
+
 MAX_NEW = 128
 
 def bench(path, label):

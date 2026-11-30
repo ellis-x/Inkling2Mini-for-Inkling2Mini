@@ -41,6 +41,13 @@ def main():
         _BACKEND_LM = True
     model.eval()
 
+    if os.environ.get("ENGINE_USE_FUSION", "0") == "1":
+        try:
+            from compiled_decode import fuse_attention_projections
+            fuse_attention_projections(model)
+        except Exception as exc:
+            print(f"attention projection fusion unavailable (fallback to separate): {exc}", file=sys.stderr, flush=True)
+
     facade = None
     draft = None
     target_layer_ids = None
@@ -118,6 +125,22 @@ def main():
                     break
         print(json.dumps({"done": True}), flush=True)
 
+    def last_row_logits(model, tokens, cache):
+        """Logits of the last prompt position only (generate/choice_logprobs).
+
+        Bit-identical to the full-logits path for that row's ops (the final
+        norm, lm_head, softcap, and unpadded slice), skipping the full
+        (prompt_len x vocab) matmul + fp32 materialization.
+        """
+        hidden = model.model.language_model(tokens, cache=cache)
+        last = hidden[:, -1:, :]
+        logits = model.lm_head(last)
+        text = model.args.text
+        softcap = text.final_logit_softcapping
+        logits = logits.astype(mx.float32)
+        logits = mx.tanh(logits / softcap) * softcap
+        return logits[..., : text.unpadded_vocab_size]
+
     def run_generate(prompt, max_new_tokens, eos):
         if facade is not None:
             return run_generate_dspark(prompt, max_new_tokens, eos)
@@ -127,7 +150,7 @@ def main():
             out = model(tokens, cache=cache)
             logits = out.logits
         else:
-            logits = model(tokens, cache=cache)
+            logits = last_row_logits(model, tokens, cache)
         mx.eval(logits)
         next_token = mx.argmax(logits[0, -1]).item()
         emitted = 0
@@ -171,7 +194,7 @@ def main():
             out = model(tokens, cache=cache)
             logits = out.logits
         else:
-            logits = model(tokens, cache=cache)
+            logits = last_row_logits(model, tokens, cache)
         mx.eval(logits)
         lp = logits[0, -1].astype(mx.float32)
         lse = mx.logsumexp(lp)

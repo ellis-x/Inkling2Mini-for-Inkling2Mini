@@ -100,3 +100,18 @@
     so the decode-time sliding-layer key-position isinstance check matches the caches make_cache() creates;
   model.py — `_run_loop_captured` added (flat loop, captures at visits + 48 final-normalized), same ops as
     `_run_loop`; `__call__` accepts capture_layer_ids / speculative_verify / skip_final_norm.
+
+## Fused q/r/gate/sink projection (2026-11-27, REJECTED — not shipped)
+- Added a fused matmul (q + r + gate + sink) installed at runtime by
+  `fuse_attention_projections()` (engine/compiled_decode.py), using the SAME rows
+  (concatenated weights). Prefill's 4 separate Linears + the coding step both route
+  through `Attention._project()` in vendored layers.py (falls back to separate Linears
+  when uninstalled).
+- Verified: engine-level probe WITH the fusion is faster on TTFT (930.5 vs 947.6 ms) and
+  bench_flat shows flat 22.10 vs 22.25 ms/tok (IDENTICAL tokens). BUT quality collapses:
+  ROUGE-L 0.3594 (< 0.5 gate, was 0.5469), prefix-with-reference 4/128 (was 57/128),
+  MMLU dev 0.72. The full 6552x2304 bf16 GEMM changes numerics enough to flip greedy
+  argmax within a few tokens. REJECTED.
+- Fusion stays in the tree as an OPT-IN (ENGINE_USE_FUSION=1) for debugging; the default
+  ships separate projections. bench_flat.py and engine/run both gate on it. Shipped
+  default verified at prefix 57/128, ROUGE-L 0.5469, MMLU 0.73, TPS 44.38, TTFT 947.6.

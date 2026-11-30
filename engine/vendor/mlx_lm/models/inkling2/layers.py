@@ -12,7 +12,11 @@ from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.moe import SwitchLinear, _gather_sort, _scatter_unsort
 from mlx_vlm.models.cache import BatchRotatingKVCache, RotatingKVCache
 from mlx_lm.models.inkling2.config import TextArgs
-from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
+from mlx_lm.models.inkling2.kernels import (
+    depth_attention,
+    relative_attention,
+    prepare_attention_heads,
+)
 
 __all__ = [
     "Attention",
@@ -268,31 +272,66 @@ class Attention(nn.Module):
             self.num_heads, args.d_rel, args.rel_l2_clip_threshold
         )
         self.eps = args.rms_norm_eps
+        # Optional runtime-fused projection (installed by the engine): a single
+        # matmul (q, r, gate, sink) on hidden_states. Falls back to the original
+        # separate Linears when None. Bit-identical rows are used (same weights).
+        self._fused = None
+        self._fused_w = None
+        self._fused_layout = None
+
+    def _project(self, hidden_states: mx.array):
+        """Return (query_states, relative_states, gate, sinks)."""
+        if self._fused is not None:
+            out = hidden_states @ self._fused_w.T
+            q0, q_dim, r0, r_dim, g0, g_dim, s0, s_dim = self._fused_layout
+            return (
+                out[..., q0 : q0 + q_dim],
+                out[..., r0 : r0 + r_dim],
+                out[..., g0 : g0 + g_dim],
+                out[..., s0 : s0 + s_dim],
+            )
+        return (
+            self.q_proj(hidden_states),
+            self.r_proj(hidden_states),
+            self.gate_proj(hidden_states),
+            self.sink_proj(hidden_states),
+        )
 
     def _attend(
         self,
         hidden_states: mx.array,
-        query_states: mx.array,
         key_states: mx.array,
         value_states: mx.array,
-        relative_states: mx.array,
         cache: Any | None,
         tau: mx.array | None = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
-        gate = self.gate_proj(hidden_states)
-        sinks = self.sink_proj(hidden_states)
+        query_states, relative_states, gate, sinks = self._project(hidden_states)
 
         query_states = query_states.reshape(B, L, self.num_heads, -1)
         key_states = key_states.reshape(B, L, self.num_key_value_heads, -1)
         value_states = value_states.reshape(B, L, self.num_key_value_heads, -1)
         relative_states = relative_states.reshape(B, L, self.num_heads, -1)
-        query_states = self.q_l2_clip(query_states)
-        key_states = self.k_l2_clip(key_states)
-        value_states = unweighted_rms_norm(
-            value_states.astype(mx.float32), self.eps
-        ).astype(value_states.dtype)
-        relative_states = self.rel_l2_clip(relative_states)
+        prepared = prepare_attention_heads(
+            query_states,
+            key_states,
+            value_states,
+            relative_states,
+            self.q_l2_clip.scale,
+            self.rel_l2_clip.scale,
+            self.q_l2_clip.threshold,
+            self.rel_l2_clip.threshold,
+            self.eps,
+        )
+        if prepared is not None:
+            query_states, key_states, value_states, relative_states = prepared
+        else:
+            query_states = self.q_l2_clip(query_states)
+            key_states = self.k_l2_clip(key_states)
+            value_states = unweighted_rms_norm(
+                value_states.astype(mx.float32), self.eps
+            ).astype(value_states.dtype)
+            relative_states = self.rel_l2_clip(relative_states)
         if tau is not None:
             query_states = (query_states.astype(mx.float32) * tau).astype(
                 query_states.dtype
@@ -394,10 +433,8 @@ class SlidingAttention(Attention):
         )
         return self._attend(
             hidden_states,
-            self.q_proj(hidden_states),
             key_states,
             value_states,
-            self.r_proj(hidden_states),
             kv_cache,
         )
 
@@ -443,10 +480,8 @@ class FullAttention(Attention):
         )
         return self._attend(
             hidden_states,
-            self.q_proj(hidden_states),
             key_states,
             value_states,
-            self.r_proj(hidden_states),
             kv_cache,
             tau=tau[..., None, None],
         )
