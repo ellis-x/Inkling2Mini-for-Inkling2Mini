@@ -1,0 +1,19 @@
+#!/bin/bash
+# Build llama.cpp (Metal) plus the engine driver into the engine cache.
+# Run once by the harness (15 min limit) before any prompt exists.
+set -ex
+CACHE="${ENGINE_CACHE:-$(cd "$(dirname "$0")/.." && pwd)/.engine-cache}"
+SRC=engine/vendor/llama.cpp
+OUT="$CACHE/llama-build"
+DRV="$CACHE/driver-src-build"
+mkdir -p "$OUT" "$DRV/inc/nlohmann"
+ln -sf "$(cd "$SRC" && pwd)/vendor/nlohmann/json.hpp" "$DRV/inc/nlohmann/json.hpp"
+cmake -S "$SRC" -B "$OUT" -G Ninja -DGGML_METAL=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_APP=OFF -DGGML_CURL=OFF
+cmake --build "$OUT" --target llama -j"$(sysctl -n hw.ncpu)"
+# engine driver (links libllama)
+c++ -std=c++17 -O3 -DNDEBUG -Wno-deprecated-declarations \
+    -I "$SRC/include" -I "$SRC/ggml/include" -I "$DRV/inc" \
+    engine/driver.cpp \
+    -Wl,-rpath,"$OUT/bin" "$OUT/bin/libllama.dylib" \
+    -o "$DRV/driver"
+echo "built driver at $DRV/driver"

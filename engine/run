@@ -1,13 +1,11 @@
-#!/Users/Shared/inkling2/py/bin/python
-"""Placeholder engine: speaks the protocol but generates nothing. Replace it with a real engine."""
-import json, sys
-
-print(json.dumps({"ready": True}), flush=True)
-for line in sys.stdin:
-    req = json.loads(line)
-    if req["op"] == "generate":
-        print(json.dumps({"done": True}), flush=True)
-    elif req["op"] == "choice_logprobs":
-        print(json.dumps({"lp": [0.0] * len(req["candidates"])}), flush=True)
-    elif req["op"] == "logprobs":
-        print(json.dumps({"lp": [0.0] * (len(req["tokens"]) - req["from"])}), flush=True)
+#!/bin/bash
+# Hidden harness runs this: engine/run --model <model dir>.
+# Spawns the C++ driver built by engine/build; speaks the JSONL protocol on stdin/stdout.
+set -e
+CACHE="${ENGINE_CACHE:-$(cd "$(dirname "$0")/.." && pwd)/.engine-cache}"
+DRV="$CACHE/driver-src-build/driver"
+if [ ! -x "$DRV" ]; then
+    echo "engine: driver not found at $DRV; run engine/build first" >&2
+    exit 1
+fi
+exec "$DRV" "$@"
