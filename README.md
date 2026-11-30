@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s003
+# Inkling 2 Mini for Inkling 2 Mini · s006
 
-This branch is version **s003** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s006** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** Fused Metal kernels
-- **Started from:** s002 (branch `s002`)
-- **Score vs llama.cpp:** 1.259×
+- **What this session did:** Argmax inside the graph
+- **Started from:** s003 (branch `s003`)
+- **Score vs llama.cpp:** 1.276×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 

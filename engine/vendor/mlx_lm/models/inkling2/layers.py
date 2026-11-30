@@ -180,7 +180,7 @@ class ShortConvolution(nn.Module):
             and hidden_states.dtype == mx.bfloat16
             and K == 4
             and B == 1
-            and 1 <= L <= 8
+            and 1 <= L <= 8192
             and C % 128 == 0
         ):
             try:

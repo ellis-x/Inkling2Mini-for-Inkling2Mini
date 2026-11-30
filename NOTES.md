@@ -130,3 +130,42 @@
   broke multi-position logprobs; restored the full forward for that op.
 - Confirmed fixed: logprobs/choice_logprobs/generate all work via dev/client.py (choice_logprobs
   lp values plausible; logprobs per-position works).
+
+## Session s006 (2026-11-27) — decode contract change + conv gate + startup compile removal
+Changes kept (all verified bit-identical):
+- short_conv fused kernel gate widened 1<=L<=8 -> 1<=L<=8192 in
+  engine/vendor/mlx_lm/models/inkling2/layers.py (line 183). Bit-identical out/window at
+  L=1/8/1024/2224; ~1.14x faster at L=2224 (prefill). Kept.
+- Decode contract: engine/compiled_decode.py step_fn now returns
+  `next_token = mx.argmax(logits[0, -1], axis=-1)` (scalar) as the FIRST array, instead of
+  raw logits; warm_compile unpacks `token_out, *_`. engine/run uses `token_out.item()`
+  (mlx has no .ravel() — was fixed after the ravel() crash; naive .ravel()[0] breaks).
+- Adaptive flat capacity: engine/run computes
+  capacity = ((len(prompt) + max_new_tokens + 63) // 64) * 64 per request (was fixed 4096).
+  Smaller global buffers -> faster flat SDPA (captures ~5% of prefill+decode).
+- Flat compiled graph now compiles LAZILY inside the first request (warm-up, untimed).
+  Startup no longer calls warm_compile(model) at capacity 4096 (wasteful/mismatched graph);
+  engine/run only imports compiled_decode and sets _flat_ok. warm_compile() still exported
+  for dev/measure_compile.py.
+- Robustness: a mid-generation flat.step() failure now re-prefills the vanilla cache over
+  prompt+printed tokens and resumes plain (was: uncaught exception killing the engine).
+- bench_flat.py: fixed the vanilla branch's next_token (was relying on the flat path's
+  token_out; 128/128 identical after fix).
+- dev/test_compiled.py, dev/verify_flat.py, dev/measure_compile2.py, dev/debug_flat.py:
+  `.ravel()[0].item()` -> `.item()` under the new contract.
+
+Measured (default env, dev/speed_probe.py):
+  TTFT 935.1 ms (baseline ~1041.6 s003; probe noise ±20ms), TPS 46.01, new_tokens 128,
+  prefix 57/128 (identical to plain vanilla), runs_identical=true, lazy load_s 2.6s.
+- bench_flat.py (default env): vanilla 26.43 ms/tok (37.8 TPS) -> flat 21.44 ms/tok (46.6 TPS),
+  1.233x; 128/128 identical.
+- verify_flat.py: IDENTICAL 128/128. test_compiled.py: IDENTICAL prefix 64/64.
+- fidelity.py: ROUGE-L 0.5469 (identical to plain; dev prompt). mmlu_dev.py: 0.73 (unchanged
+  baseline; choice_logprobs untouched).
+- Engine (same flow, speed_probe): 128/128 identical runs, prefix 57/128.
+
+Notes:
+- Engine contract (engine/run) unchanged otherwise: JSONL protocol, generate/choice_logprobs/
+  logprobs ops; _last_row_logits for generate/choice_logprobs; run_logprobs keeps full forward.
+- Unchanged: ENGINE_DSPARK path (mlx_vlm only), ENGINE_FLAT default ON (mlx_lm), DSpark off.
+- Session files NOT deleted; engine/run.mlx_lm.bak etc. are pre-existing.

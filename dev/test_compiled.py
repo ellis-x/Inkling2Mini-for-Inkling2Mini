@@ -46,15 +46,15 @@ def vanilla_path():
 def flat_path():
     cache, next_token = prefill()
     from compiled_decode import FlatRuntime
-    fr = FlatRuntime(model, cache, capacity=4096, window=1024)
+    fr = FlatRuntime(model, cache, capacity=((len(prompt_tokens) + MAX_NEW + 63) // 64) * 64, window=1024)
     tokens = []
     while len(tokens) < MAX_NEW:
         if next_token == EOS:
             break
         tokens.append(next_token)
         cur = mx.array([next_token], dtype=mx.int32)
-        logits = fr.step(cur)
-        next_token = mx.argmax(logits[0, -1, :]).item()
+        token_out = fr.step(cur)
+        next_token = int(token_out.item())
     return tokens
 
 print("vanilla generating...", flush=True)

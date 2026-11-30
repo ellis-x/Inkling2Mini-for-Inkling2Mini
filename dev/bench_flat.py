@@ -29,7 +29,8 @@ def bench(path, label):
     else:
         from compiled_decode import FlatRuntime
         t0 = time.time()
-        fr = FlatRuntime(model, cache, capacity=4096, window=1024)
+        capacity = ((len(prompt_tokens) + MAX_NEW + 63) // 64) * 64
+        fr = FlatRuntime(model, cache, capacity=capacity, window=1024)
         t_compile = time.time() - t0
         print(f"  (flat init/compile: {t_compile:.1f}s)", flush=True)
     tokens_out = []
@@ -42,9 +43,10 @@ def bench(path, label):
             cur = mx.array([next_token], dtype=mx.int32)[None]
             logits = model(cur, cache=cache)
             mx.eval(logits)
+            next_token = mx.argmax(logits[0, -1]).item()
         else:
-            logits = fr.step(mx.array([next_token], dtype=mx.int32))
-        next_token = mx.argmax(logits[0, -1]).item()
+            token_out = fr.step(mx.array([next_token], dtype=mx.int32))
+            next_token = int(token_out.item())
     warm = len(tokens_out)
     t0 = time.time()
     seq = list(tokens_out)
@@ -56,9 +58,10 @@ def bench(path, label):
             cur = mx.array([next_token], dtype=mx.int32)[None]
             logits = model(cur, cache=cache)
             mx.eval(logits)
+            next_token = mx.argmax(logits[0, -1]).item()
         else:
-            logits = fr.step(mx.array([next_token], dtype=mx.int32))
-        next_token = mx.argmax(logits[0, -1]).item()
+            token_out = fr.step(mx.array([next_token], dtype=mx.int32))
+            next_token = int(token_out.item())
     dt = time.time() - t0
     n = len(seq) - warm
     tps = n / dt

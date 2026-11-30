@@ -62,10 +62,9 @@ def main():
     _flat_ok = False
     if use_flat and not _BACKEND_LM:
         try:
-            from compiled_decode import warm_compile
-            warm_compile(model)
+            import compiled_decode  # noqa: F401
             _flat_ok = True
-            print("flat compiled decode path ready", file=sys.stderr, flush=True)
+            print("flat compiled decode path ready (lazy compile)", file=sys.stderr, flush=True)
         except Exception as exc:
             print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
 
@@ -145,11 +144,14 @@ def main():
         mx.eval(logits)
         next_token = mx.argmax(logits[0, -1]).item()
         emitted = 0
+        printed = []
         flat = None
         if _flat_ok:
             try:
                 from compiled_decode import FlatRuntime
-                fr = FlatRuntime(model, cache, capacity=4096, window=1024)
+
+                capacity = ((len(prompt) + max_new_tokens + 63) // 64) * 64
+                fr = FlatRuntime(model, cache, capacity=capacity, window=1024)
                 if fr.can_handle(max_new_tokens):
                     flat = fr
                 else:
@@ -162,20 +164,38 @@ def main():
                 break
             print(json.dumps({"t": next_token}), flush=True)
             emitted += 1
+            printed.append(next_token)
             if emitted >= max_new_tokens:
                 break
             if flat is not None:
-                logits = flat.step(mx.array([next_token], dtype=mx.int32))
-                next_token = mx.argmax(logits[0, -1], axis=-1).item()
+                try:
+                    token_out = flat.step(mx.array([next_token], dtype=mx.int32))
+                    next_token = int(token_out.item())
+                    continue
+                except Exception as exc:
+                    # Flat state advanced past what the vanilla cache holds.
+                    # Re-prefill the vanilla cache over prompt+printed tokens and
+                    # resume with the plain path so the request still completes.
+                    print(f"flat step failed ({exc}); plain decoder for remaining tokens", file=sys.stderr, flush=True)
+                    flat = None
+                    cache = model.make_cache()
+                    full = mx.array(prompt + printed, dtype=mx.int32)[None]
+                    if _BACKEND_LM:
+                        out = model(full, cache=cache)
+                        logits = out.logits
+                    else:
+                        logits = _last_row_logits(model, full, cache)
+                    mx.eval(logits)
+                    next_token = mx.argmax(logits[0, -1]).item()
+                    continue
+            cur = mx.array([next_token], dtype=mx.int32)[None]
+            if _BACKEND_LM:
+                out = model(cur, cache=cache)
+                logits = out.logits
             else:
-                cur = mx.array([next_token], dtype=mx.int32)[None]
-                if _BACKEND_LM:
-                    out = model(cur, cache=cache)
-                    logits = out.logits
-                else:
-                    logits = model(cur, cache=cache)
-                mx.eval(logits)
-                next_token = mx.argmax(logits[0, -1]).item()
+                logits = model(cur, cache=cache)
+            mx.eval(logits)
+            next_token = mx.argmax(logits[0, -1]).item()
         print(json.dumps({"done": True}), flush=True)
 
     def run_choice_logprobs(prompt, candidates):
