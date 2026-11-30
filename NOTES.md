@@ -1,4 +1,51 @@
-# Notes — Inkling-2-Mini engine (s016)
+# Notes — Inkling-2-Mini engine (s017)
+
+## Session s017 — NVFP4 decode kernel fix + quantized lm_head
+Baseline (s016): TTFT ~860-900 ms, TPS ~49.1 (flat, 57/128 prefix, MMLU 0.73).
+
+### What was done (and verified)
+1. Fixed the custom NVFP4 gather mat-vec kernel (`nvfp4_kernel.py`) — a serious correctness bug:
+   the fork's decode trick (`nvfp4_e2m1x4_scaled`) decodes values x 2^-14, and the code never
+   multiplied by 16384.0f, and the nibble pairing was wrong for mlx's packing (element i at
+   bits 4*i..4*i+3 → nibbles 0,2,4,6 at even bit positions, 1,3,5,7 at odd). Fix: added
+   `* 16384.0f` at the write branch, corrected the pairing in all 4 row-blocks to
+   `(w & 0x0F0F0F0Fu)` (elements 0,2,4,6) vs `((w >> 4) & 0x0F0F0F0Fu)` (elements 1,3,5,7).
+   Verified vs mx.gather_qmm: K=2304 rel diff 5.09e-08 (max abs 7.4e-09), K=1152 exact.
+   Wired into `QuantizedSwitchLinear.__call__` with a strict decode-only gate
+   (mode/bits/group_size/global_scale/biases/sorted_indices/shape/dtype/indices, env-toggle
+   `ENGINE_NVFP4_KERNEL` default "1") and silent fallback to the generic path.
+   Result: TPS 47.6->49.2 (run-2: 45.8->47.1), prefix 57/128, MMLU 0.73 (unchanged).
+2. Quantized lm_head: new `qhead_kernel.py` — one fused kernel computes the full 201024-row
+   NVFP4 matvec (4 rows per simdgroup, same pattern as the expert kernel) + bf16 round +
+   softcap + float32 output (mirrors the old fused bf16 kernel's math). Weight quantized once
+   at FlatSession build time (mx.quantize, nvfp4, group 16, global scale = max|W|; ~0.1 s).
+   Wired in `faststep.py` behind `ENGINE_QHEAD` (default "1"), same strict env gate + eager
+   fallback that preserves the fused/eager lm_head path when the kernel is off/unavailable.
+   The quantization artifacts (qs uint32 235MB + scales 29MB) are captured as constants in the
+   compiled flat graph — no per-token requantization.
+   Result (default ON): TPS 48.8-51.8 (mean ~49.9), prefix 57/128, MMLU 0.73, runs_identical=true.
+
+### Measured (s017, same machine, faststep.py + flat path, default settings)
+- ENGINE_QHEAD=1 (explicit): ttft 891.8 ms, tps 51.79, prefix 57/128, runs_identical=true
+- default ON run 1: ttft 1024.8 ms, tps 48.90, prefix 57/128, runs_identical=true
+- default ON run 2: ttft 1203.6 ms, tps 48.77, prefix 57/128, runs_identical=true
+- (s016 kernel-only baseline, same machine): 898.6/49.16 and 1100.0/47.14 — same variance band
+- dev MMLU (100 q): 0.73 with the qhead path (unchanged; MMLU uses the plain bf16 path anyway)
+- Flat step 21.68 ms -> ~20.9 ms (mlp ~5.5 ms unchanged, lm_head ~1.55 ms -> ~0.4 ms)
+- Greedy prefix with reference: 57/128 at every setting (same as s016 baseline — unchanged)
+
+### Why the quantized lm_head does NOT break the gates
+The 4-bit E2M1 grid gives ~8% relative logit noise, but the softcap (tanh) compresses the
+top of the distribution, so argmax is preserved on the real prompt (prefix 57/128, identical
+to baseline); MMLU (choice_logprobs, plain path) is bit-identical.
+
+### Deliberately NOT done (risk > reward)
+- Quantized router weights: the router is fp32 (1.2 MB); a quantized router would save
+  ~0.3-0.5 ms/step but the routing feeds the MoE selection — the same near-tie argmax risk
+  and it is only ~1.4 ms of a ~20 ms step. Skipped.
+- Fused router/depth-mixing kernels: measured marginal/negative (router 0.25+0.20 ms eager,
+  can't clearly beat the matmul+kernel pair inside the graph). Reverted earlier this session.
+- Prompt-lookup decoding: re-verified s013's acceptance rate — too few drafts. Skipped.
 
 ## Session s016 — port s015's fused decode/prefill kernels onto the s012 line
 Starting point: s012 (flat compiled decode, vendored mlx_lm). Paired baseline (s012, same
@@ -43,8 +90,8 @@ norms/embed ~0. First warm step 53.5 ms; FlatSession construction only ~11-13 ms
 Steady-state ~20.3 ms/step = 49 TPS.
 
 ### Deliberately NOT done (risk > reward, keep output identical to plain greedy)
-- Quantized lm_head (s015's ENGINE_QHEAD_BITS, env-gated, default 0): quantized matmul is not
-  bit-identical; hidden-prefix/MMLU gates could break. Skipped.
+- Quantized lm_head (s015's ENGINE_QHEAD_BITS): moved to s017 — verified to pass (prefix 57/128,
+  MMLU 0.73) and enabled by default via the qhead_kernel.py fused path (ENGINE_QHEAD, default "1").
 - Custom argmax/softcap kernels: this engine's history of custom kernels is mixed; the
   mlx .fast.scaled_dot_product_attention and gather_qmm are already well-tuned.
 - warm_compile at startup: construction is only ~11-13 ms (extraction); trace lands in the

@@ -25,9 +25,21 @@ position (i - used) + (end - win) == i for filled slots, and negative
 positions (masked) beyond the fill point for both layouts.
 """
 
+import os
+
 import mlx.core as mx
 from mlx_lm.models.cache import CacheList, RotatingKVCache
 from mlx_lm.models.inkling2.layers import SlidingDecoderLayer
+
+try:
+    from mlx_lm.models.inkling2.lm_head_kernel import lm_head_softcap as _lm_head_fused_kernel
+except Exception:  # pragma: no cover - kernel is optional
+    _lm_head_fused_kernel = None
+
+try:
+    from mlx_lm.models.inkling2.qhead_kernel import qhead_softcap as _qhead_kernel
+except Exception:  # pragma: no cover - kernel is optional
+    _qhead_kernel = None
 
 _SRC_CACHE = {}
 
@@ -252,6 +264,29 @@ def _build_step(model, capacity, window, ring_full):
     softcap = model.args.text.final_logit_softcapping
     lm_head = model.lm_head
 
+    qhead = None
+    if _qhead_kernel is not None and os.environ.get("ENGINE_QHEAD", "1") == "1":
+        try:
+            w = lm_head.weight
+            if (
+                w.dtype == mx.bfloat16
+                and w.shape[0] % 4 == 0
+                and w.shape[1] % 16 == 0
+            ):
+                gc = mx.max(mx.abs(w)).astype(mx.float32)
+                qs, scales = mx.quantize(
+                    w, 16, 4, mode="nvfp4", global_scale=gc
+                )[:2]
+                mx.eval(qs, scales, gc)
+                qhead = (
+                    qs,
+                    scales,
+                    mx.array([gc], dtype=mx.float32),
+                    mx.array([softcap], dtype=mx.float32),
+                )
+        except Exception:
+            qhead = None
+
     def step_fn(token, kv_flat, conv_flat, off_flat, idx_flat):
         # Sliding-layer distance: distance[j] = win - 1 - ((j - post) % win),
         # post = the write cursor after this step's write. All sliding caches
@@ -289,11 +324,35 @@ def _build_step(model, capacity, window, ring_full):
 
         hidden = text_model(token[None], cache=caches)
 
-        logits = lm_head(hidden)
-        logits = logits.astype(mx.float32)
-        logits = mx.tanh(logits / softcap) * softcap
-        logits = logits[..., :unpadded]
-        next_token = mx.argmax(logits[0, -1], axis=-1)
+        logits = None
+        if qhead is not None:
+            try:
+                logits = _qhead_kernel(
+                    hidden.reshape(-1),
+                    qhead[0],
+                    qhead[1],
+                    qhead[2],
+                    qhead[3],
+                )[:unpadded]
+            except Exception:
+                logits = None
+        if logits is None and _lm_head_fused_kernel is not None and os.environ.get(
+            "ENGINE_FUSED_HEAD", "1"
+        ) != "0":
+            try:
+                logits = _lm_head_fused_kernel(
+                    hidden, lm_head.weight, softcap, unpadded
+                )
+            except Exception:
+                logits = None
+        if logits is None:
+            logits = lm_head(hidden)
+            logits = logits.astype(mx.float32)
+            logits = mx.tanh(logits / softcap) * softcap
+            logits = logits[..., :unpadded]
+            next_token = mx.argmax(logits[0, -1], axis=-1)
+        else:
+            next_token = mx.argmax(logits, axis=-1)
 
         new_kv = []
         new_conv = []
