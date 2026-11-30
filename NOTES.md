@@ -938,3 +938,116 @@ shipped engine is worse than no win. The default path is left untouched.
   dev/dspark_accept.py (probe), dev/bench_lrows.py (L-row step timing) — all
   dev/test tooling, not part of the default path.
 - No ENG_SPEC=1 default; default path stays flat-pipelined.
+
+## Session s030 — the L-row verify step (acceptance-first)
+
+Context: s029 established that DSpark speculation does not pay with the
+compiled L-row verify: L=2 29.7 ms / L=4 36.3 ms / L=8 49.4 ms (roughly
+2x/4x the L=1 cost), so the best case predicted ~58-60 tok/s (zero commit)
+against the flat engine's ~57-63 tok/s. s030's job: break down the L-row
+step, make the L=2..4 rows cost closer to one row, and quantify how exact
+the L=4 path is vs the sequential L=1 chain.
+
+### Step 1 — component breakdown of the L-row step
+
+Harness: dev/bench_lrows.py (compiled flat step, same machinery as
+engine/faststep.py, pipelined enqueue-N-sync-once). The L=4 path's attention
+uses a per-row fused SDPA call (same kernel call shape as the L=1 flat path,
+one call per row, per-row sinks from sinks[0, r] and per-row distance
+dr = shared_distance - (L - 1 - r), masked with -inf for future slots).
+This was near-identical to s029's merged-fused attempt, but the merged version
+broadcast sinks[0,0] over all rows (wrong sinks — rejected), while the per-row
+loop keeps bit-identical shapes. Numbers (pipelined median, dev-prompt state):
+
+  L=1  15.1 ms   L=2  23.3 ms   L=4  32.2 ms   L=8  43.5 ms (5.4 ms/row)
+
+per-row margin over L=1: L=2 +8.2 ms (+54%), L=4 +17.1 ms (+113%). The per-row
+margin is ~5.6 ms/row — mostly the L-times-more-kernel-launch overhead from
+the per-row fused attention calls (a 47-visit model with one fused call per
+row × 47 sliding visits at L=4 ≈ 188 fused calls, plus per-row sink/bias
+materialization). The lm_head is NOT the bottleneck (~1.2-1.3 ms at L=2/L=4);
+the text_model (heads prepare + MoE + convs + norms at M=L) is ~25-32 ms.
+
+### Step 2 — pushing L=2..4 toward L=1's cost
+
+Target L=4 <= ~22 ms: NOT reached. The per-row fused-attention loop is the
+cost driver (extra kernel launches + extra rows of MoE/heads). A merged
+single-call path would cost ~22 ms but is not bit-exact (broadcast sinks).
+The relative_attention Metal kernel (supports per-row sinks) is ~35-40 ms at
+L=4 (worse than the per-row loop). The honest remaining lever is a NEW fused
+kernel with per-row sinks/masks, which is out of budget for this session.
+
+### Step 3 — exactness: L=4 vs 4 sequential L=1 steps
+
+Harness: dev/exact_lrows.py (125 blocks x 4 rows = 500 positions; chain = 4
+L=1 steps on a cloned state; L=4 step on the same state; per-row max abs logit
+diff + argmax agreement vs the chain; kv state diff after the block).
+Result: argmax agreement 427/500 = 85.4% (99.0% in blocks 0-24, 71-84% in
+blocks 75-124), max abs logit diff 17.45 (0.7 at block 0, ~16 at block 120).
+KV state diff after the block (per-block, max over visits): 0.1-0.6 bf16-level
+in the just-written slots (slots 0-3), zero in history slots; global slots
+0.06-0.39 in just-written slots; conv state 0.9-1.8 (bf16-level quantization
+of the residual stream). The harness's cumulative max over all 125 blocks is
+21.53 (kv) / 17.45 (logits) — a 128-token generation would show ~15% tokens
+diverging from the flat engine, hence the drift story below.
+
+Per-row attention is structurally identical to the L=1 path (one fused call
+per row, same mask shape); the divergence comes from EVERY other M=4 matmul in
+the model (q/k/v/o/gate/sink/rel projections, heads-prepare at M=4, MoE
+gate_up/down at M=4, lm_head at M=4, conv state update at M=4), all of which
+carry bf16 low-bit differences vs the M=1 chain, and those errors compound
+through the 48 layer visits (~10-17 absolute logit diff at the end of long
+sequences). Nothing cheap makes the L=4 path bit-identical to the L=1 chain;
+the only bit-identical design is 4 sequential L=1 steps (the default loop).
+NOT bit-identical. This is the same fp-noise class as the switch between
+compiled and eager-but-equivalent code, not a wiring bug (tokens match at
+block 0, kv/conv diffs concentrate in just-written slots, global diffs
+zero in history).
+
+### Step 4 — draft cost / commit (deferred)
+
+Draft cost remains ~10-15 ms/call (9.6 ms warm, s029) and per-cache commit
+(s029's mlx_vlm per-cache transaction) is ~10-30 ms CPU/round — both not
+addressed this session (step 4 out of budget; s029's stand-alone measurement
+stands). An in-graph commit (rewind cursors to the accepted position,
+ring slot save/restore, conv state) would be the right fix but is
+out of scope here.
+
+### Step 5 — verdict and the arithmetic
+
+Speculation does not clear the >= 25% bar at any block size with the
+honest costs (L=4 verify ~32 ms best case):
+- bs=4, summary: 2.760 tokens/round / (32+12+5ms) = 2.760/0.049 = 56 tok/s —
+  parity with the flat ~57.5 tok/s.
+- bs=8, ppl windows: 3.469 tokens/round / (43.5+12ms) = 3.469/0.0555 = 62 tok/s
+  before commit; with a realistic 10-20 ms commit: 3.469/(43.5+12+15ms) =
+  50 tok/s — below parity. (s029 with the old L=8 49.4 ms: 58.3 tok/s /
+  43.7 tok/s — even zero-commit is only parity.)
+- dev bs=2: 1.852/(23.3+12) = 48 tok/s — below parity.
+
+Plus the exactness result above (85.4% per-row argmax agreement, growing
+divergence with position): the speculative path would emit tokens that
+diverge from the flat engine at ~15% of rows over 500 positions — well
+outside the drift gate (default is 2/24 divergent windows, spec would not
+stay at 0/24; ROUGE-L would likely land ~0.88-0.90, below the 0.97 bar).
+**Verdict: do NOT wire ENGINE_SPEC=1 this session.** Confirmed s029's honest
+negative; the gap is structural, not a wiring bug. The flat default path is
+untouched (L=1 code path identical to s027/s029, byte-identical token stream).
+
+### Smoke test (default path, s030)
+
+dev/smoke_check.py — 128 tokens on the dev prompt, TTFT 877.7 ms (s027: 889 ms),
+tok1-32 matches the s029 baseline ([200008, 371, 150409, 171960, 149887,
+161043, 14, 73992, 149879, 150406, 13, 170289, 150684, 153074, 161043, 13,
+170289, 149935, 159502, 13, 170289, 149895, 162944, 25, 150406, 156090,
+149929, 145040, 164109, 152656, 13]). Default path byte-identical to s027.
+
+### What was NOT done (with reason)
+
+- The merged-fused single-call attention path (sinks broadcast) was measured
+  at 22.5/30.3 ms (L=2/L=4) but rejected — not bit-exact (wrong per-row sinks).
+- NEW fused kernel with per-row sinks/masks: out of budget (risk/reward:
+  L=4 ~22 ms at best, 85% argmax agreement still unresolved).
+- In-graph commit machinery (rewind cursors to accepted position, ring
+  save/restore, conv state): out of budget.
+

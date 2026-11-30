@@ -420,6 +420,38 @@ class Attention(nn.Module):
         S = key.shape[2]
         end = cache.offset if cache is not None else L
         bf16 = query.dtype == key.dtype == value.dtype == mx.bfloat16
+        shared_distance = getattr(cache, "_shared_distance", None)
+        ring_full = getattr(cache, "_ring_full", False)
+        flat_sliding_full = getattr(cache, "_flat_kv", False) and shared_distance is not None and ring_full
+        flat_global = getattr(cache, "_flat_layout", False)
+        if L > 1 and B == 1 and bf16 and (flat_sliding_full or flat_global):
+            # L-row flat path: per-row fused SDPA, identical kernel/shapes/
+            # reduction order to the L=1 flat path (same fused kernel call,
+            # one call per row). Future rows (slots with negative distance)
+            # are masked with -inf.
+            R = position_bias.shape[-1]
+            outs = []
+            for r in range(L):
+                if flat_sliding_full:
+                    dr = shared_distance - (L - 1 - r)
+                else:
+                    dr = (end - L + r) - mx.arange(S)
+                bias = mx.take(position_bias[0, r], mx.clip(dr, 0, R - 1), axis=-1)
+                bias = mx.where(dr < R, bias, mx.zeros_like(bias))
+                bias = mx.where(dr >= 0, bias, -mx.inf)
+                attn_out = mx.fast.scaled_dot_product_attention(
+                    query[:, :, r : r + 1, :],
+                    key,
+                    value,
+                    scale=self.scaling,
+                    mask=bias.astype(query.dtype)[None, :, None, :],
+                    sinks=sinks[0, r].astype(query.dtype),
+                    window_size=(self.sliding_window if self.sliding_window else -1),
+                    force_fused=True,
+                )
+                outs.append(attn_out)
+            return mx.concatenate(outs, axis=2).transpose(0, 2, 1, 3)
+
         if L > 1 and _use_kernels() and bf16:
             key_start = mx.broadcast_to(S - end, (B,))
             return relative_attention(
