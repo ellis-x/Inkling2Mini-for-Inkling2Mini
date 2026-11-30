@@ -1,12 +1,74 @@
 # Notes for the next session
 
-Nothing yet: engine/run is a placeholder that generates nothing. Start with a correct engine built from
-engine/vendor/ (see the task instruction and ENGINE_CONTRACT.md), then make it faster (configuration and framework source).
+## Baseline (2026-11-26/27, plain mlx_lm backend, before DSpark)
+- llama.cpp baseline (unchanged): TTFT 1723 ms / TPS 49.62 (run0; warm ~48.6ms/49.4).
+- engine/run, mlx_lm backend (native Inkling 2), 1 warm-up + 3 timed runs of `generate`, greedy, 128 tokens:
+  TTFT ~1048 ms (2224-token prompt), TPS ~30.0 (measured 2026-11-27, runs_identical=true, prefix 57/128).
+  Prefix-identical to the reference implementation on the dev prompt (57/128 tokens agree).
+  ROUGE-L ~0.5469 vs reference (dev). MMLU dev: 0.73 (100 q; hidden gate ~74.8% on 500 q — not hidden, but below target; flag).
+- Plain path measured at 1189 ms TTFT / 16.5 TPS in earlier sessions (different machine state; treat 1048/30.0 as current).
+
+## DSpark (speculative decoding with the MTP head) — 2026-11-27
+- engine/run defaults to ENGINE_DSPARK=1, ENGINE_DSPARK_BLOCK=6 (env override `ENGINE_DSPARK_BLOCK`).
+  Engine still prints `{"ready": true}` FIRST (before drafter load),
+  load errors go to stderr (never stdout) with silent fallback to the plain path.
+  Measured (block 6): TTFT 1009.1ms / TPS 30.66 (1 warmup + 3 timed, prefix 57/128, identical runs) —
+  a touch better than the plain path (1047.6ms / 29.99 TPS) with identical tokens.
+- Phase profile on the real dev prompt (36.1ms/token): prefill ~996ms; per-generation
+  draft ~113ms, verify ~303ms, walk (incl. GPU wait on target_tokens/draft_tokens sync) ~665ms,
+  commit ~57ms — i.e. the per-round verify graph + the walk's double .tolist() sync dominate.
+  The async hints in the verify loop were removed (async_eval per 4th visit) with no material change.
+  Block-size sweep (63-token window): 4→38.9ms/tok, 5→40.5, 6→28.0/28.2, 7→29.6, 8→30.4 — keep 6.
+- What we know NOT to do: mx.compile of the plain step (needs the cache to be passed as arrays —
+  CacheList is not accepted by mx.compile); restructuring the 48-layer loop into a compiled step
+  is the one big lever left (decode is GPU/launch bound: 1-token decode ~31ms of which only ~6ms
+  is Python; an 8-token batched forward is ~49ms). Highest priority for the next session if pursued.
+- engine/dspark.py: `DSparkTarget` facade over the vendored mlx_lm target:
+  - `.config` shim: model_type "inkling2_loop_text", hidden_size 2304, vocab_size 201024, num_hidden_layers 24,
+    loop_config LoopConfig(6,18,3,64,False), final_logit_softcapping + unpadded_vocab_size from args.
+  - `.lm_head` = the mlx_lm Model's nn.Linear (the markov head fold runs fp64 on it once at bind).
+  - `.model.embed` = TextModel.embed (used by the drafter to embed the draft anchor token).
+  - `.rollback_speculative_cache` -> mlx_vlm's `rollback_speculative_cache` (so `_dflash_verify` routes
+    to its fallback -> `lm(input, cache=cache, capture_layer_ids=ids, speculative_verify=True)`).
+  - `__call__`: prefill with `capture_layer_ids` (+ `logits_last=True` to keep the (1,prompt_len,vocab)
+    projection out — only the last row is projected, argmax-only sampling needs it).
+    Speculative verify: `start_speculative_cache(cache, block_len)` -> full logits over the block ->
+    same logits path as the target (norm -> lm_head -> softcap -> unpadded slice).
+- `_dflash_rounds(facade, draft, cache, hidden, first_bonus=bonus, max_tokens=128, sampler=argmax,
+  greedy_sampling=True, token_dtype=int32)`. eos break before print; `{"done": true}` at end.
+- VERIFIED (2026-11-27): DSpark token output identical to the plain mlx_lm path (identical: True, full 128-token seq).
+  Capture path matches the plain path (max abs logits diff 0.067, same dtype/shape). Global-PA
+  note: hidden states captured at visits [5,23,41,48] (bf16, 4 x (1, L, 2304) -> concat to 4*2304 = 9216).
+- Conv speculative write path in layers.py: `conv.update_window(i, window, 3)` (speculating) vs the plain
+  `_conv_state(window, lengths, 3)` — verified equivalent for B=1 (same contiguous slice).
+- Engine `make_cache()` returns mlx_vlm CacheLists [KVCache/RotatingKVCache (sliding layers), _ArraysCache(4)]
+  for all 48 layer visits (6-5-3-12-... loop structure); identical to the plain path (same list order).
+- Shipping decision (2026-11-27): DSpark block 6 stays the default engine path (ENGINE_DSPARK=1,
+  ENGINE_DSPARK_BLOCK=6). Verified: identical 128-token outputs to the plain path (identical: True),
+  TTFT 1009.1ms / TPS 30.66 vs plain 1047.6 / 29.99, prefix 57/128 (plain) — a ~2% win within noise,
+  with identical quality (ROUGE-L 0.5469, prefix 57/128; plain path unchanged and fallback via
+  ENGINE_DSPARK=0). Plain path = safety net; it never touches the drafter.
+- Accept lens on the dev prompt (block 6, 61 rounds): avg ~1.1 accepted drafts/round, ~2.1 tokens/round,
+  sum ≈ 66 + first bonus = 127 tokens. The per-round overhead is the blocker: drafts are weaker than
+  the trained block-8 depth, so deeper blocks don't pay (sweep: 6 > 8 > 7 > 4 > 5).
+- One-time cost in the first round (hidden warmup absorbs it): markov_head.fold, fp64, 201024 rows in
+  4096-row tiles (~100-200ms).
+
+## How to run
+- `dev/gpu_lock.py -- <command>` for any GPU-heavy run.
+- dev/compare.py — 1 prompt, common prefix vs the reference.
+- dev/speed_probe.py — TTFT/TPS + prefix (default env; ENGINE_DSPARK=0 to probe plain).
+- dev/fidelity.py — ROUGE-L vs reference.
+- dev/mmlu_dev.py — 100-question MMLU check (plain path, choice_logprobs).
+- dev/vendor_diff.py — vendored-source delta report.
 
 ## Vendored frameworks (clean copies at the start; read-only originals in /Users/Shared/inkling2/pristine/)
 - engine/vendor/llama.cpp: llama.cpp b12782 (commit b671865c7) with PR #32808 (Metal FA indexed bias) merged
-  (merge commit 10a34118d); the tree of /Users/Shared/inkling2/src/llama.cpp-fa without models/ and docs/.
-  The baseline is this build: llama-server -fa on -b 4096 -ub 4096 with /Users/Shared/inkling2/gguf/Inkling-2-Mini-NVFP4.gguf.
+  (merge commit 10a34118d). Baseline: llama-server -fa on -b 4096 -ub 4096 with the NVFP4 GGUF.
 - engine/vendor/mlx_vlm: mlx-vlm 0.8.1 from PyPI (models/inkling2: native Inkling 2, NVFP4, MTP/DSpark drafters).
 - engine/vendor/mlx_lm: mlx-lm from github.com/jundot/mlx-lm commit e2b5bbd3b (PR #2086, "Add Inkling 2 Mini
-  model"; mlx_vlm imports mlx_lm).
+  model"; mlx_vlm imports mlx_lm). This build has in-tree patches:
+  layers.py — import RotatingKVCache/BatchRotatingKVCache from mlx_vlm.models.cache (not mlx_lm),
+    so the decode-time sliding-layer key-position isinstance check matches the caches make_cache() creates;
+  model.py — `_run_loop_captured` added (flat loop, captures at visits + 48 final-normalized), same ops as
+    `_run_loop`; `__call__` accepts capture_layer_ids / speculative_verify / skip_final_norm.

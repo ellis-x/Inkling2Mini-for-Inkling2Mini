@@ -10,7 +10,7 @@ from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.moe import SwitchLinear, _gather_sort, _scatter_unsort
-from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
+from mlx_vlm.models.cache import BatchRotatingKVCache, RotatingKVCache
 from mlx_lm.models.inkling2.config import TextArgs
 from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
 
@@ -668,8 +668,12 @@ class DecoderLayer(nn.Module):
 
         if conv is not None:
             n = self.post_mlp_convolution.kernel_size - 1
-            for i, window in enumerate(conv_states):
-                conv[i] = _conv_state(window, conv.lengths, n)
+            if conv.is_speculating:
+                for i, window in enumerate(conv_states):
+                    conv.update_window(i, window, n)
+            else:
+                for i, window in enumerate(conv_states):
+                    conv[i] = _conv_state(window, conv.lengths, n)
             conv.advance(block_residual.shape[1])
         hidden_states = residual + hidden_states.astype(mx.float32)
         return hidden_states.astype(dtype), block_states

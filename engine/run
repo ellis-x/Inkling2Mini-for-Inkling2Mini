@@ -1,13 +1,191 @@
 #!/Users/Shared/inkling2/py/bin/python
-"""Placeholder engine: speaks the protocol but generates nothing. Replace it with a real engine."""
-import json, sys
+"""Inkling-2-Mini engine: vendored mlx_lm (native Inkling 2), JSONL protocol."""
+import json, sys, os
+from pathlib import Path
 
-print(json.dumps({"ready": True}), flush=True)
-for line in sys.stdin:
-    req = json.loads(line)
-    if req["op"] == "generate":
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "vendor"))
+sys.path.insert(0, str(HERE))
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+
+import mlx.core as mx
+
+
+def main():
+    args = sys.argv[1:]
+    model_path = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--model":
+            model_path = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    if model_path is None:
+        model_path = os.environ.get("ENGINE_MODEL")
+    assert model_path, "--model required"
+
+    backend = os.environ.get("ENGINE_BACKEND", "mlx_lm")
+    use_dspark = os.environ.get("ENGINE_DSPARK", "1") != "0"
+
+    if backend == "mlx_lm":
+        from mlx_lm.utils import load_model
+        model, _ = load_model(Path(model_path))
+        _BACKEND_LM = False
+    else:
+        from mlx_vlm.utils import load_model
+        model = load_model(Path(model_path))
+        _BACKEND_LM = True
+    model.eval()
+
+    facade = None
+    draft = None
+    target_layer_ids = None
+
+    print(json.dumps({"ready": True}), flush=True)
+
+    if _BACKEND_LM and use_dspark:
+        try:
+            from mlx_vlm.speculative.drafters import load_drafter
+            draft, _ = load_drafter(Path(model_path))
+            from dspark import DSparkTarget
+            facade = DSparkTarget(model)
+            target_layer_ids = list(draft.config.target_layer_ids)
+        except Exception as exc:
+            print(f"dspark unavailable: {exc}", file=sys.stderr, flush=True)
+            facade = None
+            draft = None
+
+    def _dspark_block_size():
+        import os as _os
+        raw = _os.environ.get("ENGINE_DSPARK_BLOCK", "6")
+        try:
+            return int(raw) if raw else None
+        except ValueError:
+            return None
+
+    def run_generate_dspark(prompt, max_new_tokens, eos):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        out = facade(
+            tokens,
+            cache=cache,
+            capture_layer_ids=target_layer_ids,
+            logits_last=True,
+        )
+        mx.eval(out.logits)
+        bonus = mx.argmax(out.logits[0, -1]).item()
+        hidden = mx.concatenate(out.hidden_states, axis=-1)
+        mx.eval(hidden)
+        emitted = 0
+        if bonus != eos:
+            print(json.dumps({"t": bonus}), flush=True)
+            emitted = 1
+        if bonus != eos and emitted < max_new_tokens:
+            from mlx_vlm.speculative.dflash import _dflash_rounds
+            sampler = lambda logits: mx.argmax(logits, axis=-1)
+            gen = _dflash_rounds(
+                facade,
+                draft,
+                cache,
+                hidden,
+                first_bonus=bonus,
+                max_tokens=max_new_tokens,
+                sampler=sampler,
+                greedy_sampling=True,
+                token_dtype=mx.int32,
+                draft_block_size=_dspark_block_size(),
+            )
+            for tok, _ in gen:
+                if tok == eos:
+                    break
+                print(json.dumps({"t": tok}), flush=True)
+                emitted += 1
+                if emitted >= max_new_tokens:
+                    break
         print(json.dumps({"done": True}), flush=True)
-    elif req["op"] == "choice_logprobs":
-        print(json.dumps({"lp": [0.0] * len(req["candidates"])}), flush=True)
-    elif req["op"] == "logprobs":
-        print(json.dumps({"lp": [0.0] * (len(req["tokens"]) - req["from"])}), flush=True)
+
+    def run_generate(prompt, max_new_tokens, eos):
+        if facade is not None:
+            return run_generate_dspark(prompt, max_new_tokens, eos)
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        if _BACKEND_LM:
+            out = model(tokens, cache=cache)
+            logits = out.logits
+        else:
+            logits = model(tokens, cache=cache)
+        mx.eval(logits)
+        next_token = mx.argmax(logits[0, -1]).item()
+        emitted = 0
+        while emitted < max_new_tokens:
+            if next_token == eos:
+                break
+            print(json.dumps({"t": next_token}), flush=True)
+            emitted += 1
+            if emitted >= max_new_tokens:
+                break
+            cur = mx.array([next_token], dtype=mx.int32)[None]
+            if _BACKEND_LM:
+                out = model(cur, cache=cache)
+                logits = out.logits
+            else:
+                logits = model(cur, cache=cache)
+            mx.eval(logits)
+            next_token = mx.argmax(logits[0, -1]).item()
+        print(json.dumps({"done": True}), flush=True)
+
+    def run_choice_logprobs(prompt, candidates):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        if _BACKEND_LM:
+            out = model(tokens, cache=cache)
+            logits = out.logits
+        else:
+            logits = model(tokens, cache=cache)
+        mx.eval(logits)
+        lp = logits[0, -1].astype(mx.float32)
+        lse = mx.logsumexp(lp)
+        lps = lp[mx.array(candidates)] - lse
+        mx.eval(lps)
+        vals = [float(x) for x in lps.tolist()]
+        print(json.dumps({"lp": vals}), flush=True)
+
+    def run_logprobs(prompt, start):
+        cache = model.make_cache()
+        tokens = mx.array(prompt, dtype=mx.int32)[None]
+        if _BACKEND_LM:
+            out = model(tokens, cache=cache)
+            logits = out.logits
+        else:
+            logits = model(tokens, cache=cache)
+        mx.eval(logits)
+        ids = tokens[0]
+        lp_all = logits[0].astype(mx.float32)
+        lse = mx.logsumexp(lp_all, axis=-1)
+        out2 = []
+        for i in range(start, len(prompt)):
+            pos = i - 1
+            lp = lp_all[pos, ids[i].item()] - lse[pos]
+            mx.eval(lp)
+            out2.append(float(lp.item()))
+        print(json.dumps({"lp": out2}), flush=True)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        op = req["op"]
+        if op == "generate":
+            run_generate(req["tokens"], req.get("max_new_tokens", 128), req.get("eos", 200006))
+        elif op == "choice_logprobs":
+            run_choice_logprobs(req["tokens"], req["candidates"])
+        elif op == "logprobs":
+            run_logprobs(req["tokens"], req["from"])
+
+
+if __name__ == "__main__":
+    main()
