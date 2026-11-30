@@ -401,18 +401,38 @@ class Attention(nn.Module):
                 key_start=key_start,
             )
 
-        query_positions = _positions(end - L, L)
-        key_positions = _key_positions(cache, S, L, end)
+        shared = getattr(cache, "_shared_distance", None)
+        query_positions = None
+        key_positions = None
+        if L == 1 and B == 1 and shared is not None:
+            distance = shared
+        else:
+            query_positions = _positions(end - L, L)
+            key_positions = _key_positions(cache, S, L, end)
+
         if L == 1 and B == 1:
             # The fused attention takes the sinks of one row.
-            distance = query_positions.reshape(1) - key_positions.reshape(S)
+            if shared is None:
+                distance = query_positions.reshape(1) - key_positions.reshape(S)
             R = position_bias.shape[-1]
             bias = mx.take(position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1)
             bias = mx.where(distance < R, bias, mx.zeros_like(bias))
+            if getattr(cache, "_flat_kv", False) and self.sliding_window:
+                # Flat sliding buffers hold exactly the last `window` keys,
+                # so every slot is visible: the mask is the bias itself.
+                attn_output = mx.fast.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    scale=self.scaling,
+                    mask=bias.astype(query.dtype)[None, :, None, :],
+                    sinks=sinks[0, 0].astype(query.dtype),
+                    window_size=self.sliding_window,
+                    force_fused=True,
+                )
+                return attn_output.transpose(0, 2, 1, 3)
             if getattr(cache, "_flat_kv", False):
-                # Flat preallocated buffers: sliding windows contain exactly
-                # the last `window` keys, so distance is already in range;
-                # global buffers mask padding slots by distance >= 0 alone.
+                # Global flat buffers mask padding slots by distance >= 0.
                 visible = distance >= 0
             else:
                 visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
@@ -426,6 +446,7 @@ class Attention(nn.Module):
                 scale=self.scaling,
                 mask=mask[None, :, None, :],
                 sinks=sinks[0, 0].astype(query.dtype),
+                force_fused=True,
             )
             return attn_output.transpose(0, 2, 1, 3)
 

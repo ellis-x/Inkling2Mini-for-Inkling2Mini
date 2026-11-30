@@ -130,3 +130,60 @@
   broke multi-position logprobs; restored the full forward for that op.
 - Confirmed fixed: logprobs/choice_logprobs/generate all work via dev/client.py (choice_logprobs
   lp values plausible; logprobs per-position works).
+
+## Session s004 (2026-11-27) — kernel investigation, prefill ablation, decode experiments
+- Custom decode-attention kernel (kernels.py `decode_attention`, B=1 L=1 sliding+global): built and
+  verified numerically (S=1024 max abs diff 1.95e-3 vs fused SDPA path; S=4096 4.88e-4) but SLOWER
+  than the production SDPA path (0.334 ms/visit sliding, 0.375 ms/visit global vs SDPA 0.204 ms/visit;
+  end-to-end flat decode 24.02 ms vs 21.79 ms) — abandoned; code remains as dead code in kernels.py.
+- Flat-path mask cleanup re-verified: sliding branch drops the no-op `visible` computation (steady
+  state all-visible), keeps the bias mask; global branch masks padding via `distance >= 0`. bench_flat
+  128/128 IDENTICAL, ~21.8-22.0 ms/tok.
+- Prefill ablation (2224-token dev prompt, ~931 ms full): no MLP 473.4 ms (MLP ~458 ms, ~50% of prefill;
+  sorted gather_qmm path identical to mlx_vlm); no attention 627.6 ms (attention ~304 ms); no conv
+  868.7 ms (conv ~63 ms). No clean prefill win found.
+- Decode experiments (all measured, all reverted — no win):
+  - forced sort for decode (ENGINE_FORCE_SORT=1; indices.size=8 < 64): 22.70 ms vs 22.00 baseline, not faster; reverted.
+  - message-gate batching (4 gates/loop-visit → 1 stacked einsum): stubbing MessageGate.__call__ leaves
+    21.82 vs 21.85 ms/tok — gates cost ~0 ms (compiled graph hides them); skipped.
+  - global-capacity reduction (4096 → 2560): 21.53 vs 21.76 ms/tok (<0.3 ms); skipped.
+- Measured end-to-end (dev/speed_probe.py, default env, flat path): TTFT 935.7 ms, TPS 45.16,
+  prefix 57/128, runs_identical=true. bench_flat: vanilla 26.98 ms vs flat 22.70/21.76 ms (1.19x), 128/128 identical.
+  ROUGE-L 0.5469 (dev prompt), MMLU dev 0.73 (100 q) — both match s003.
+- Decision: ship s003's flat path unchanged. Decode (SDPA ~7 ms, MLP ~6 ms, attention total ~10.5 ms of ~22 ms/tok)
+  is at its practical plateau without deep restructuring; prefill is MLP-bound (~458 ms of ~931 ms);
+  no safe win found this session.
+
+## Session s004 rollout (2026-11-27)
+Engine unchanged from s003: mlx_lm backend + flat compiled decode (ENGINE_FLAT=1 default).
+End-to-end probe: TTFT 935.7 ms (llama.cpp ~1750 ms -> ~1.87x), TPS 45.16 (llama.cpp 51 -> 0.886x),
+prefix 57/128 vs reference, runs_identical=true. ROUGE-L 0.5469 (dev prompt), MMLU dev 0.73 (100 q) - both
+match s003. Verified no bench_flat token divergence (128/128 IDENTICAL).
+SESSION-REPORT-BEGIN
+Approach
+  - Goal: beat llama.cpp on TTFT and TPS. Shipped the s003 flat-compiled decode path (mlx_lm backend) and
+    re-validated it on this session; investigated three decode/prefill levers one at a time and kept only
+    verified-safe changes.
+Results (default env, dev prompt 2224 tokens, 128 greedy tokens)
+  - speed_probe.py: TTFT 935.7 ms / TPS 45.16 / prefix 57/128 / runs_identical=true.
+  - ROUGE-L 0.5469 (identical to reference impl on the dev prompt); MMLU dev 0.73 (100 questions) - both
+    match s003. vendor_lines_changed 449 (3 mlx_lm files).
+Worked
+  - Flat compiled decode path (engine/compiled_decode.py): preallocated KV/conv ring buffers, offset as
+    dynamic 1-element int32 array, single mx.compile graph per decode step; verified 128/128 IDENTICAL to
+    the vanilla path and 1.19x faster (21.8-22.0 ms/tok vs 26.0-26.5). TTFT 930-936 ms (~1.87x llama.cpp).
+  - Abandoned-after-measurement decode attention kernel documented in kernels.py (kept as dead code).
+Did not work / skipped (all measured, not wired in)
+  - Custom fused decode-attention Metal kernel (0.334 ms/visit sliding vs SDPA 0.204; end-to-end 24.02 vs
+    21.79 ms/tok) - abandoned, code left as a recorded experiment.
+  - Sorted-storage MoE in decode (forced sort, indices.size=8<64): 22.70 ms vs 22.00 baseline - reverted.
+  - 4-gate message-gate batching: gates cost ~0 ms (compiled graph hides them; stubbing leaves 21.82 vs
+    21.85 ms/tok) - skipped.
+  - Global-buffer capacity 4096 -> 2560: 21.53 vs 21.76 ms/tok (<0.3 ms) - skipped.
+  - Prefill MLP: 458 ms of ~931 ms prefill (sorted gather_qmm, identical to mlx_vlm) - no clean win found.
+Next
+  - Decode remains MLP- and SDPA-bound; no safe restructuring laid out yet. Deeper option: sorted-storage
+    MoE tuning for the decode path (already measured worse) or custom fused attention (already measured
+    worse). Prefill MLP (50% of TTFT) is the largest remaining lever; a grouped-expert-sorted prefill is
+    the obvious next probe, but the sorted path already matches mlx_vlm and the gain is speculative.
+SESSION-REPORT-END

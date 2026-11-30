@@ -143,15 +143,24 @@ def build_compiled_step(model, capacity, window):
     lm_head = model.lm_head
 
     def step_fn(token, kv_flat, conv_flat, off_flat, idx_flat):
+        # Sliding-layer distance: distance[j] = win - 1 - ((j - post_idx) % win),
+        # where post_idx is the cursor after the write. All sliding caches share
+        # one window size and cursor (same prompt, same window), so one compute.
+        distance = None
+        if sliding_idx:
+            win = plans[sliding_idx[0]][3]
+            first_idx = idx_flat[sliding_ids[sliding_idx[0]]]
+            post = mx.where(first_idx >= win, mx.zeros_like(first_idx), first_idx) + 1
+            distance = win - 1 - ((mx.arange(win) - post) % win)
         caches = []
         for i in range(n_visits):
-            t, heads, dim, win = plans[i]
+            t, heads, dim, wini = plans[i]
             keys = kv_flat[2 * i]
             values = kv_flat[2 * i + 1]
             off = off_flat[i]
             if t == "sliding":
                 shim = FlatRotatingCache.__new__(FlatRotatingCache)
-                shim.max_size = win
+                shim.max_size = wini
                 shim.keep = 0
                 shim.heads = heads
                 shim.head_dim = dim
@@ -160,9 +169,10 @@ def build_compiled_step(model, capacity, window):
                 shim.offset = off
                 shim._idx = idx_flat[sliding_ids[i]]
                 shim._flat_kv = True
+                shim._shared_distance = distance
             else:
                 shim = FlatGlobalCache.__new__(FlatGlobalCache)
-                shim.capacity = win
+                shim.capacity = wini
                 shim.heads = heads
                 shim.head_dim = dim
                 shim.keys = keys

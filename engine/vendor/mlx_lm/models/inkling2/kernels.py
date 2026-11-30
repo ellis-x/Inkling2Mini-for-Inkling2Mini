@@ -7,7 +7,12 @@ from mlx_lm.kernels.common import row_threads, scalar
 __all__ = [
     "depth_attention",
     "relative_attention",
+    "decode_attention",
 ]
+
+
+def _use_kernels() -> bool:
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
 # Attention of learned queries over the depth sources of each token, in one
@@ -393,3 +398,142 @@ def short_conv(state, weight, x, write_window=True):
         output_dtypes=dtypes + ([x.dtype] if write_window else []),
     )
     return outputs
+
+
+# Fused decode attention for the B=1, L=1 loop step. One threadgroup per
+# query head; the threadgroup holds the query row in shared memory and
+# streams keys in strided chunks, then the final output row is accumulated
+# over the (raw, unnormalized) probabilities. Numerics are fp32 accumulation
+# with the same softmax semantics as the reference ops.
+_DECODE_ATTENTION_SOURCE = """
+    constexpr int GQA = HQ / HKV;
+    constexpr int MAX_KP = (S + TG - 1) / TG;
+
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint head = threadgroup_position_in_grid.x;
+    const int kv_head = head / GQA;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+
+    threadgroup float q_shared[DIM];
+    threadgroup float reduce[TG / 32];
+    threadgroup float p_shared[S];
+
+    if (tid < DIM) q_shared[tid] = float(q[head * DIM + tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scores[MAX_KP];
+    int count = 0;
+    float local_max = -INFINITY;
+    const int j_begin = int(tid) * MAX_KP;
+    const int j_end = min(j_begin + MAX_KP, S);
+    for (int j = j_begin; j < j_end; ++j) {
+        const device T* k_row = key + (size_t(kv_head) * S + j) * DIM;
+        float s = 0.0f;
+        for (int d = 0; d < DIM; d += 8) {
+            vec<T, 8> kvec = *(const device vec<T, 8>*)(k_row + d);
+            s += q_shared[d + 0] * float(kvec[0])
+                + q_shared[d + 1] * float(kvec[1])
+                + q_shared[d + 2] * float(kvec[2])
+                + q_shared[d + 3] * float(kvec[3])
+                + q_shared[d + 4] * float(kvec[4])
+                + q_shared[d + 5] * float(kvec[5])
+                + q_shared[d + 6] * float(kvec[6])
+                + q_shared[d + 7] * float(kvec[7]);
+        }
+        s *= scale;
+        int dist = distance[j];
+        float bias = (dist >= 0 && dist < R) ? float(rel[head * R + dist]) : 0.0f;
+        float val = (dist >= 0) ? (s + bias) : -INFINITY;
+        scores[count++] = val;
+        local_max = max(local_max, val);
+    }
+
+    float row_max = local_max;
+    row_max = max(row_max, simd_shuffle_xor(row_max, 1));
+    row_max = max(row_max, simd_shuffle_xor(row_max, 2));
+    row_max = max(row_max, simd_shuffle_xor(row_max, 4));
+    row_max = max(row_max, simd_shuffle_xor(row_max, 8));
+    row_max = max(row_max, simd_shuffle_xor(row_max, 16));
+    if (lane == 0) reduce[sg] = row_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    row_max = max(reduce[0], max(reduce[1], max(reduce[2], reduce[3])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sink = float(sinks[head]);
+    row_max = max(row_max, sink);
+
+    float local_sum = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        float p = metal::exp(scores[i] - row_max);
+        p_shared[j_begin + i] = p;
+        local_sum += p;
+    }
+
+    float row_sum = local_sum;
+    row_sum += simd_shuffle_xor(row_sum, 1);
+    row_sum += simd_shuffle_xor(row_sum, 2);
+    row_sum += simd_shuffle_xor(row_sum, 4);
+    row_sum += simd_shuffle_xor(row_sum, 8);
+    row_sum += simd_shuffle_xor(row_sum, 16);
+    if (lane == 0) reduce[sg] = row_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    row_sum = reduce[0] + reduce[1] + reduce[2] + reduce[3];
+    row_sum += metal::exp(sink - row_max);
+
+    float o = 0.0f;
+    for (int j = 0; j < S; ++j) {
+        o += p_shared[j] * float(value[(size_t(kv_head) * S + j) * DIM + tid]);
+    }
+    out[head * DIM + tid] = OT(o / row_sum);
+"""
+
+_decode_attention_kernel = mx.fast.metal_kernel(
+    name="decode_attention",
+    input_names=["q", "key", "value", "rel", "sinks", "distance", "scale"],
+    output_names=["out"],
+    source=_DECODE_ATTENTION_SOURCE,
+    ensure_row_contiguous=False,
+    compile_options={"math_mode": "safe"},
+    atomic_outputs=False,
+)
+
+
+def decode_attention(q, k, v, rel, sinks, distance, scale, *, hq, dim):
+    """Fused decode attention for the B=1, L=1 path.
+
+    NOTE: ABANDONED (2026-11-27) - slower than the production SDPA path
+    (0.334 ms/visit sliding vs 0.204 ms/visit SDPA; end-to-end flat decode
+    24.02 ms vs 21.79 ms). Kept as a measured experiment, not wired in.
+
+    q: (Hq, D) bf16; k, v: (Hkv, S, D) bf16; rel: (Hq, R) bf16;
+    sinks: (Hq,) fp32; distance: (S,) int32; scale: float.
+    Returns (Hq, D) bf16.
+    """
+    if not _use_kernels():
+        return None
+    Hkv, S, D = k.shape
+    TG = 128
+    q = mx.contiguous(q)
+    k = mx.contiguous(k)
+    v = mx.contiguous(v)
+    rel = mx.contiguous(rel)
+    sinks = mx.contiguous(sinks.astype(mx.float32))
+    distance = mx.contiguous(distance.astype(mx.int32))
+    return _decode_attention_kernel(
+        inputs=[q, k, v, rel, sinks, distance, scalar(scale)],
+        template=[
+            ("T", q.dtype),
+            ("OT", q.dtype),
+            ("DIM", D),
+            ("HQ", hq),
+            ("HKV", Hkv),
+            ("R", rel.shape[-1]),
+            ("S", S),
+            ("TG", TG),
+        ],
+        grid=(hq * TG, 1, 1),
+        threadgroup=(TG, 1, 1),
+        output_shapes=[(hq, D)],
+        output_dtypes=[q.dtype],
+    )[0]
