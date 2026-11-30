@@ -176,13 +176,13 @@ class ShortConvolution(nn.Module):
         B, L, C = hidden_states.shape
         if (
             conv_mask is None
-            and conv_state is not None
             and hidden_states.dtype == mx.bfloat16
             and K == 4
             and B == 1
-            and 1 <= L <= 8
             and C % 128 == 0
         ):
+            if conv_state is None:
+                conv_state = mx.zeros((B, K - 1, C), hidden_states.dtype)
             try:
                 from mlx_lm.models.inkling2.kernels import short_conv
 

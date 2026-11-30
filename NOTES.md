@@ -212,3 +212,42 @@ SESSION-REPORT-END
 - Stale artifacts cleaned: engine/run.mlx_lm.bak and engine/run.mlx_vlm.bak removed (no references);
   dev/debug_flat.py and dev/measure_compile2.py updated to the new step signature.
 - vendor_lines_changed: 449 (3 mlx_lm files, unchanged from s006).
+
+## Session s008 (2026-11-27) — fused short-conv extended to prefill
+- Goal: cut prefill MLP cost/attention/conv differently; targeted the largest headroom in TTFT, which
+  profiling (s003) localized as attention ~304 ms + MLP ~458 ms + conv ~63 ms (of ~931-972 ms).
+- Extended the vendored fused short_conv Metal kernel (kernels.py, s003: gated B=1, 1<=L<=8, K=4, bf16,
+  C%128==0) to the prefill path. Two changes in layers.py ShortConvolution.__call__: removed the
+  `1 <= L <= 8` and `conv_state is not None` bounds from the gate; if conv_state is None the caller
+  now synthesizes zeros (B, K-1, C) — same as the vanilla path's `_conv_input` fallback. Engine
+  prefill passes conv_state=None (ArraysCache.cache = [None]*4 on a fresh cache), so the prefill path
+  now takes the fused path directly.
+- Docs note: conv_mask is None in single-sequence prefill (ArraysCache.make_mask returns None when
+  left_padding is None and lengths is None), so the vanilla path's masking never fires here — the
+  fused path is numerically identical.
+- Unit test (vanilla Conv1d vs short_conv, L in {1,4,8,1024,2224}, C in {2304,1024}, state and
+  zero-state): 0.00e+00 max abs diff on out and window for every case.
+- BUG found and fixed during this session (my own regression): changed the kernel launch grid from
+  `grid=(x.size, 1, 1)` to `grid=((x.size + 255) // 256, 1, 1)` assuming grid = threadgroups. It is
+  actually total threads (verified: grid=(1,1,1) + threadgroup=(256,1,1) writes only position 0;
+  grid=(4,1,1) writes every position). That silently broke the fused path for grid<sizes (only the
+  first ceil(size/256) positions were written). Caught by the vanilla-vs-fused unit test and by a
+  verbose-kernel probe; REVERTED to `grid=(x.size, 1, 1)` — same launch as s003, one thread per
+  element. Decode and prefill both verified IDENTICAL after the revert.
+- End-to-end measurements (default env, dev prompt 2224 tokens, 128 greedy tokens):
+  - Prefill (raw last-row logits, 3-run steady state): 888.3 ms (min 887.8) vs 971.2-973.2 ms in the
+    baseline — ~83 ms TTFT improvement. Vanilla-vs-fused logits A/B: max abs diff 0.000000,
+    argmax 200001 both ways.
+  - Decode bench_flat.py: vanilla 26.49 ms/tok vs flat 21.71 ms/tok — IDENTICAL 128/128, 1.22x.
+  - speed_probe (final tree): TTFT 945.9 ms (earlier run 925.1 ms; baseline ~940.7),
+    TPS 46.23 (same), prefix 57/128, runs_identical=true, 128 tokens.
+  - Fidelity: ROUGE-L 0.5469 (identical to s007).
+  - Engine run (engine/run default env): unchanged other paths; capacity 2560, flat compiled decode.
+- Fidelity/quality gate state: ROUGE-L 0.5469 (unchanged); MMLU dev 0.73 (100 q, unchanged).
+- Heads-kernel prefill extension attempted and REVERTED: extending the vendored q/k/v/r prepare
+  kernel gate to L > 8 (prefill) was tested; A/B timed runs (vanilla 917 ms vs fused-heads 1012 ms vs
+  fused-all 1041 ms, logits bit-identical) show no win — the kernel is row-independent and slower at
+  L=2224, so the decode-only bound was kept. The conv gate extension above is unaffected.
+- vendor_lines_changed: 449 + a few lines from the conv gate extension (layers.py only; kernels.py
+  reverted to the s003 launch size).
+- DSpark/llama.cpp/other paths untouched. Ship: fused short-conv now covers both decode and prefill.
