@@ -25,9 +25,16 @@ position (i - used) + (end - win) == i for filled slots, and negative
 positions (masked) beyond the fill point for both layouts.
 """
 
+import os
+
 import mlx.core as mx
 from mlx_lm.models.cache import CacheList, RotatingKVCache
 from mlx_lm.models.inkling2.layers import SlidingDecoderLayer
+
+try:
+    from mlx_lm.models.inkling2.lm_head_kernel import lm_head_softcap as _lm_head_fused_kernel
+except Exception:  # pragma: no cover - kernel is optional
+    _lm_head_fused_kernel = None
 
 _SRC_CACHE = {}
 
@@ -251,6 +258,11 @@ def _build_step(model, capacity, window, ring_full):
     unpadded = model.args.text.unpadded_vocab_size
     softcap = model.args.text.final_logit_softcapping
     lm_head = model.lm_head
+    lm_head_weight = lm_head.weight
+    fused_head = None
+    if _lm_head_fused_kernel is not None and os.environ.get("ENGINE_FUSED_HEAD", "1") != "0":
+        if lm_head_weight.dtype == mx.bfloat16 and lm_head_weight.shape[1] % 16 == 0:
+            fused_head = lm_head_weight
 
     def step_fn(token, kv_flat, conv_flat, off_flat, idx_flat):
         # Sliding-layer distance: distance[j] = win - 1 - ((j - post) % win),
@@ -289,11 +301,20 @@ def _build_step(model, capacity, window, ring_full):
 
         hidden = text_model(token[None], cache=caches)
 
-        logits = lm_head(hidden)
-        logits = logits.astype(mx.float32)
-        logits = mx.tanh(logits / softcap) * softcap
-        logits = logits[..., :unpadded]
-        next_token = mx.argmax(logits[0, -1], axis=-1)
+        logits = None
+        if fused_head is not None:
+            try:
+                logits = _lm_head_fused_kernel(hidden, fused_head, softcap, unpadded)
+            except Exception:
+                logits = None
+        if logits is None:
+            logits = lm_head(hidden)
+            logits = logits.astype(mx.float32)
+            logits = mx.tanh(logits / softcap) * softcap
+            logits = logits[..., :unpadded]
+            next_token = mx.argmax(logits[0, -1], axis=-1)
+        else:
+            next_token = mx.argmax(logits, axis=-1)
 
         new_kv = []
         new_conv = []

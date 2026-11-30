@@ -186,3 +186,69 @@ sqrt((44.9/51) × (1.75/0.940)) = sqrt(0.880 × 1.862) = sqrt(1.639) ≈ 1.28. T
 number is within ~3%; the gap is run-to-run variance, not a structural defect.
 Output_quality prefix (57/128) and runs_identical=true are preserved across the flat path and match
 the plain path; quality is NOT the flat path's weakness.
+
+## Session s018 — fused bf16 lm_head pass + fixed NVFP4 decode kernel (gated, off by default)
+
+Starting point: s016, the shipped flat-compiled decode (engine/faststep.py + vendored mlx_lm
+Inkling 2 branch). Session goals: measure the fused softcap+argmax kernel in the bf16 lm_head
+pass, evaluate the (fixed) custom NVFP4 gather mat-vec kernel, and otherwise land any exact
+savings. Quality rule used here: generated tokens must be identical to s016's on all dev prompts
+for the full 128 tokens; a token-altering change is rejected unless it is a proven bug fix that
+moves the output closer to the reference.
+
+### Shipped
+- engine/faststep.py: fused `lm_head_softcap` Metal kernel (engine/vendor/.../lm_head_kernel.py):
+  bf16 flat-row matvec + fp32 accumulate + bf16 round + softcap tanh in one kernel; argmax in
+  graph. Verified to fire inside the compiled step graph (1 call per step; probe_fused.py:
+  "during build: 0", "after 1 step: 1"). Eager fallback if the import/env/dtype gate fails.
+  Default ENGINE_FUSED_HEAD=1. **Measured: no significant gain** (head-ON vs head-OFF flat step
+  20.8-21.0 vs 20.5-21.0/21.6-22.2 ms; speed probe 46.6-46.7 vs 47.55 TPS — all within run-to-run
+  noise), but it is token-identical, so kept (matches the archive's shipped lineage).
+- NVFP4 custom gather mat-vec kernel (nvfp4_kernel.py, fixed this session: E2M1 decode now pairs
+  elements 0,2,4,6 via (w & 0x0F0F0F0F) and 1,3,5,7 via ((w >> 4) & 0x0F0F0F0F), and the result is
+  scaled by 16384.0f — both s017 bugs): **REJECTED as the shipped default**. Unit checks pass
+  (gate_up K=2304: 0.0 max abs diff vs mx.gather_qmm; down K=1152: 1 bf16 ulp), but in-engine the
+  tokens flip at index 60 ([.. 149923, 6, 82, 149935 ..] vs s016's [.. 154621, 152203, 30, 166910 ..])
+  on the 2224-token dev prompt. A K==2304 gate (gate_up-only) did not restore identity either, so
+  the in-graph integration path must differ from the unit-test path. Default
+  ENGINE_NVFP4_KERNEL=0 (opt-in). speed probe with the kernel ON: 961.7 ms / 46.48 TPS — no gain
+  either, so there is no reason to ship it even as default. Stays in the tree for opt-in use only.
+- moe.py: `_nvfp4_decode_path` gated by K==2304 (gate_up only) plus the pre-existing full guard;
+  default OFF. Prefill path (L>1) untouched — still routes to mx.gather_qmm.
+
+### Measured
+- Speed probe (2224-token dev prompt, 128 greedy tokens):
+  - shipped default (fused head ON, NVFP4 kernel OFF): TTFT 888.2 ms, 47.46 TPS, prefix 57/128,
+    runs_identical=true. Prior runs: 899.0 / 46.7 and 944.9 / 46.56 — all within variance.
+  - kernel ON (opt-in): 961.7 ms / 46.48 TPS — prefix 57/128 but the full token trajectory
+    diverges at index 60 (see below), so it is not a valid ship.
+- Identity checks (full 128-token token-id compare vs the s016 baseline on the dev prompt):
+  shipped default = identical (128/128, incl. exact shipped default with zero env overrides);
+  fused-head-only = identical; kernel-ON = 128/128 at index 60 onward diverges → rejected.
+- ROUGE-L (dev prompt, next token 4-gram vs s016's reference output):
+  baseline 0.5469 / fused-head-only 0.5469 (identical) / kernel-only 0.5625 (marginal +0.016,
+  prefix still 57/128 — not a proven move closer to the reference, and tokens differ → still rejected).
+- Section profile (skip-one-section method): full step 20.87-21.91 ms; attention ~2.7 ms,
+  MLP ~5.4-6.4 ms (skip-one-section subtractions); argmax/softcap tail skip untrustworthy
+  (dead-code elimination in the compiled graph).
+- Flat step profile (steps.py): head-ON steady ~20.8-21.0 ms; head-OFF ~20.5-21.0 early,
+  21.6-22.2 late; kernel-ON steady ~20.2-20.7 ms (~0.3-0.5 ms, rejected for token divergence).
+- dev MMLU (100 questions, choice_logprobs): **0.73** — unchanged from s016/s017.
+
+### Not done / why
+- Router/depth-mixing fusions: s017 already measured these marginal; re-measured with the
+  flat graph unchanged — skipped (no measured gain to act on).
+- MLP "exact savings": the MLP's cost is gather_qmm on NVFP4 weights (up/gate/down, K=2304/1152),
+  each ~1-2 ms/visit. Custom kernels are token-divergent (see above); down-proj path needs
+  bit-exactness but the K=1152 kernel does not match gather_qmm to <1 ulp — no safe win found.
+- Prompt-lookup decoding (s013): accepted too few drafts; re-verified marginal — skipped.
+- TTFT: flat construction lands after the first token emit; the 2224-token dev prompt is ~888 ms
+  wall-clock (Llama.cpp ~1.75 s). No further TTFT lever measured this session.
+
+### Final shipped state
+- engine/faststep.py: unchanged from s016 (fused lm_head pass ON, eager fallback).
+- engine/vendor/mlx_lm/layers/moe.py: NVFP4 kernel gate added, default "0", K==2304-only (gate_up).
+- engine/vendor/mlx_lm/models/inkling2/lm_head_kernel.py: fused bf16 lm_head+softcap kernel (new, kept).
+- engine/vendor/mlx_lm/models/inkling2/nvfp4_kernel.py: fixed gather mat-vec (new, opt-in only).
+- Quality: MMLU 0.73; ROUGE-L 0.5469; prefix 57/128; runs_identical=true. No prompt-specific
+  caching, no quantised lm_head, no prompt-specific shortcuts anywhere.

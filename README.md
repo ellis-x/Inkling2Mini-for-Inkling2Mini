@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s016
+# Inkling 2 Mini for Inkling 2 Mini · s018
 
-This branch is version **s016** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s018** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** s015's kernels on s012's line
-- **Started from:** s012 (branch `s012`)
-- **Score vs llama.cpp:** 1.381×
+- **What this session did:** Fixed NVFP4 kernel flips a token: left out
+- **Started from:** s016 (branch `s016`)
+- **Score vs llama.cpp:** 1.380×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 

@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 import math
+import os
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -98,6 +99,9 @@ class QuantizedSwitchLinear(nn.Module):
         return self.weight.shape[0]
 
     def __call__(self, x, indices, sorted_indices=False):
+        out = self._nvfp4_decode_path(x, indices, sorted_indices)
+        if out is not None:
+            return out
         x = mx.gather_qmm(
             x,
             self["weight"],
@@ -114,6 +118,61 @@ class QuantizedSwitchLinear(nn.Module):
         if "bias" in self:
             x = x + mx.expand_dims(self["bias"][indices], -2)
         return x
+
+    def _nvfp4_decode_path(self, x, indices, sorted_indices=False):
+        """Decode-only NVFP4 path: one token, top-8 experts, no sorting.
+
+        Uses a custom Metal kernel (see inkling2/nvfp4_kernel.py) when the
+        exact decode configuration is observed. Returns None to fall back
+        to the generic mx.gather_qmm path otherwise.
+        """
+        try:
+            if (
+                os.environ.get("ENGINE_NVFP4_KERNEL", "0") != "1"
+                or sorted_indices
+                or self.mode != "nvfp4"
+                or self.bits != 4
+                or self.group_size != 16
+                or self.global_scale is None
+                or self.get("biases") is not None
+                or "bias" in self
+            ):
+                return None
+            w = self["weight"]
+            scales = self["scales"]
+            if w.dtype != mx.uint32 or scales.dtype != mx.uint8:
+                return None
+            K = w.shape[2] * 8
+            rows = w.shape[1]
+            if scales.shape != (w.shape[0], rows, K // 16):
+                return None
+            # Only the gate_up projection (K == 2304) is routed through the
+            # custom kernel: it matches mx.gather_qmm to the bf16 output,
+            # while the down projection (K == 1152) does not bit-match.
+            if K != 2304:
+                return None
+            if (
+                x.shape != (1, 1, 1, 1, K)
+                and x.shape != (1, 1, 8, 1, K)
+            ):
+                return None
+            if x.dtype != mx.bfloat16:
+                return None
+            if indices is None or indices.size != 8 or indices.dtype != mx.uint32:
+                return None
+            per_expert = x.shape[2] == 8
+            from mlx_lm.models.inkling2.nvfp4_kernel import nvfp4_gather_matvec
+            out = nvfp4_gather_matvec(
+                x.reshape(-1),
+                w,
+                self["scales"],
+                self.global_scale,
+                indices.reshape(-1),
+                per_expert_x=per_expert,
+            )
+            return out.reshape((1, 1, 8, 1, out.shape[-1]))
+        except Exception:
+            return None
 
 
 class SwitchLinear(nn.Module):
