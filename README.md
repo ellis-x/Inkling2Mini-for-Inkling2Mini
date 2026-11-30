@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s024
+# Inkling 2 Mini for Inkling 2 Mini · s025
 
-This branch is version **s024** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s025** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** A drift test puts 8-bit on layers 18-23 only
-- **Started from:** s022 (branch `s022`)
-- **Score vs llama.cpp:** 1.394×
+- **What this session did:** Prefill profiled; a dead write removed
+- **Started from:** s024 (branch `s024`)
+- **Score vs llama.cpp:** 1.393×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 

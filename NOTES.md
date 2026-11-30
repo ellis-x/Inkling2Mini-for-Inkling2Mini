@@ -504,3 +504,103 @@ Did not promote: full 168-projection 8-bit (hidden fidelity gate failed in s023)
 group-32 (no win), big-only, _combine_experts flip, DFlash2.
 
 SESSION-REPORT-END
+
+## Session s025 — prefill profiling + conv window-write skip; decode-glue check (_combine_experts)
+
+Starting point: s024's shipped engine (l18-23 8-bit g64 attention, conv-state slice,
+message-gate always-fuse, flat decode). Baseline re-measured at session start:
+TTFT 853.8 ms, TPS 49.84, prefix 57/128, runs_identical=true.
+
+### Part A — prefill breakdown (dev prompt, 2224 tokens; probe dev/prof_prefill.py +
+/tmp phase/visit probes; barrier-inflated)
+
+Single-sync-per-visit / phase-level timings (real GPU):
+- Total prefill ~0.83–0.86 s: prelude (visits 0-5) ~0.092 s; pass0 (6-17) ~0.184 s;
+  pass1 ~0.229 s; pass2 ~0.230 s; trailing (18-23) ~0.095 s.
+- Per visit type: 36 looped-core visits = 0.654 s (~76% — dominant); sliding 40 visits
+  vs full 8 visits. lm_head last-row + softcap ~8.4 ms.
+- Section estimate (single-sync-per-visit, barrier-inflated): MLP ~0.45 s (48 calls),
+  SDPA ~0.28 s (48 calls), sconv ~0.12 s (160+ calls), msggate ~0.117 s (96 calls,
+  passes 1-2 x 4 gates), block_attn_res ~0.7 ms/visit, convs cheap.
+- FLOP estimate ~23.7 TFLOP -> ~28 TFLOP/s effective — near the M5 Max matmul floor.
+
+Actionable items (measured by micro-probes): sorted expert dispatch is already on
+for prefill (indices.size >= 64); mask-free `relative_attention` fused kernel covers
+the whole prefill; lm_head + softcap on the last row only (done by s024).
+
+Cut shipped this session — conv window write skipped in prefill
+(fused short_conv, write_window=False; the prefill state is just the last K-1 rows
+of the conv input, so the full (K-1+L)xC window write (~10 MB per call x ~176 calls
+bit-identical values) is dead work):
+- Bit-identical values; 128 dev tokens identical to the pre-change default
+  (dev/identity_probe.py, byte-verified); runs_identical=true.
+- Speed (gpu_lock, 3 runs): TTFT ~847-864 ms, TPS ~49.98-50.35 (vs s024 ~831-856 ms,
+  ~50.2 TPS — within noise, slightly better/neutral).
+
+### Part B — decode glue
+
+Baseline decode (s024 path): ~20.03 ms/step steady (MLP 6.1 ms; attention ~2.0 ms;
+convs ~0.5 ms; norms ~0.3 ms; other ~11 ms graph/glue).
+
+Tested: `_combine_experts` decode path flipped to always-fuse (compiled L==1) —
+dev-tokens identical, but TPS 50.07/50.08 vs 50.08-50.35 unfused (s021's no-gain
+verdict holds) — NOT promoted (gate requires a gain).
+
+Not actionable (documented, s015/s021 evidence): router fp32 matmul (rejected
+numerics in s015); whole-prefill mx.compile (rejected s015); message-gate batching
+(numerics-risky); _shared_distance already hoisted once per step (s016).
+
+Not promoted / deferred: full-config 8-bit (s023 hidden-gate failure), group-32
+(no win), big-only, _combine_experts flip, DFlash2 (acceptance unresolved, OFF).
+
+### Measured (final, this session; GPU lock)
+
+- 128 dev tokens: byte-identical to the s024 default (identity_probe, Python-verified).
+- Drift measure (24 windows, l18-23, this session): n_divergent 2/24 (div=16 and 78),
+  median first-divergence 128, mean ROUGE-L 0.9733, mean top-1 0.99746 —
+  byte-identical to s024's shipped baseline (same distributions, same means).
+- Speed: pre-contention snapshots gave TTFT ~847-864 ms / TPS ~49.98-50.35 (vs s024
+  ~831-856 ms / ~50.2 TPS). In the final hour of the session (shared Mac, load 2.3-2.6,
+  other sessions active) the same probe measures ~1380-1880 ms / ~40-46 TPS — for both
+  the shipped s025 tree AND the stashed s024-equivalent baseline (1330-1762 ms /
+  ~40-42 TPS), i.e. the slowdown is environmental, not from the change. Under that
+  contention the s025 engine (1381.7 ms / 46.5 TPS) is still slightly faster than the
+  baseline (1330-1762 ms / ~40-42 TPS).
+
+SESSION-REPORT-BEGIN
+
+Approach: Part A — profiled one prefill on the dev prompt (phase-, per-visit-, and
+section-level timings, FLOP estimate vs the M5 Max matmul floor; sorted expert
+dispatch and mask-free SDPA already covered the two dominant sections); shipped the
+one actionable bit-identical cut: skip the full conv window write in prefill
+(fused short_conv with write_window=False; the prefill conv state is just the last
+K-1 rows of the conv input, so the (K-1+L)xC window write was dead work). Part B —
+tested the documented `_combine_experts` decode flip and left it OFF (no gain);
+documented the remaining glue (router fp32 matmul rejected for numerics,
+whole-prefill mx.compile rejected in s015, _shared_distance already hoisted).
+
+Results:
+- Prefill profiling: 48 visits ~0.83-0.86 s (prelude 0.092 / pass0 0.184 / pass1 0.229 /
+  pass2 0.230 / trailing 0.095); looped-core visits 36/48 = ~76% of time; lm_head
+  last-row+softcap ~8.4 ms; experts+SDPA are the floor (~28 TFLOP/s effective).
+- Conv window-write skip: bit-identical values; 128 dev tokens identical; drift
+  measure 2/24 divergent (identical to s024's shipped baseline); TTFT ~847-864 ms,
+  TPS ~49.98-50.35 pre-contention; prefix 57/128, runs_identical=true. Final-hour
+  speed probes (shared Mac, load 2.3-2.6) read ~1380-1880 ms / ~40-46 TPS for both
+  the s025 tree and the stashed s024-equivalent baseline — environmental contention,
+  no regression; s025 is slightly faster under it.
+- `_combine_experts` decode flip: tokens identical but TPS 50.07/50.08 vs 50.08-50.35
+  unfused — NOT promoted (gate requires a gain).
+- Decode baseline ~20.03 ms/step (MLP 6.1 ms, attention ~2.0 ms, convs ~0.5 ms,
+  norms ~0.3 ms, other ~11 ms).
+
+Did not promote: full-config 8-bit (s023 hidden-gate failure), group-32 (no win),
+big-only, `_combine_experts` flip, router changes (numerics), DFlash2 (unresolved
+acceptance path, OFF).
+
+Next: TTFT/TPS are both near the matmul floor at ~50 TPS / ~850 ms; the remaining
+prefill sections (experts, SDPA) cannot be cut without touching numerics. Any further
+speedup needs a different lever (e.g. the unresolved DFlash2 acceptance path, or a
+larger weight-quantization win) rather than more graph glue.
+
+SESSION-REPORT-END

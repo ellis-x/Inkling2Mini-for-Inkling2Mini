@@ -336,6 +336,15 @@ import math as _math
 
 @lru_cache(maxsize=None)
 def _short_conv_kernel_src(write_window):
+    window_block = """
+        int base = b * (W - 1 + L) * C + c;
+        window[base + (W - 1 + t) * C] = OT(input);
+        if (t == 0) {
+            for (int j = 0; j < W - 1; ++j) {
+                window[base + j * C] = OT(float(state[b * state_strides[0] + j * state_strides[1] + c * state_strides[2]]));
+            }
+        }
+    """ if write_window else ""
     source = r"""
         uint i = thread_position_in_grid.x;
         int B = x_shape[0], L = x_shape[1], C = x_shape[2];
@@ -354,15 +363,7 @@ def _short_conv_kernel_src(write_window):
         // Match the BF16 convolution output before the FP32 residual add.
         float conv_out = float(T(value));
         out[i] = OT((conv_out + input) / divisor);
-        if (WRITE_WINDOW) {
-            int base = b * (W - 1 + L) * C + c;
-            window[base + (W - 1 + t) * C] = OT(input);
-            if (t == 0) {
-                for (int j = 0; j < W - 1; ++j) {
-                    window[base + j * C] = OT(float(state[b * state_strides[0] + j * state_strides[1] + c * state_strides[2]]));
-                }
-            }
-        }
+    """ + window_block + r"""
     """
     outputs = ["out", "window"] if write_window else ["out"]
     return mx.fast.metal_kernel(

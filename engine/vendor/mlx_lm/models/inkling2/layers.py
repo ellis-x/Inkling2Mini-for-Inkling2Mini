@@ -197,6 +197,7 @@ class ShortConvolution(nn.Module):
     ) -> tuple[mx.array, mx.array]:
         K = self.kernel_size
         B, L, C = hidden_states.shape
+        fresh = conv_state is None
         if (
             conv_mask is None
             and hidden_states.dtype == mx.bfloat16
@@ -209,6 +210,14 @@ class ShortConvolution(nn.Module):
             try:
                 from mlx_lm.models.inkling2.kernels import short_conv
 
+                if fresh and L >= K - 1:
+                    # The prefill state is just the last K-1 rows of the input;
+                    # skip writing the full window (only the last rows are used).
+                    fused = short_conv(
+                        conv_state, self.conv1d.weight, hidden_states, write_window=False
+                    )
+                    if fused is not None:
+                        return fused[0], hidden_states[:, -(K - 1):, :]
                 fused = short_conv(conv_state, self.conv1d.weight, hidden_states)
                 if fused is not None:
                     out, window = fused
