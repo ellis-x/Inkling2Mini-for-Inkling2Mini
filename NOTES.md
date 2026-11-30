@@ -100,3 +100,33 @@
     so the decode-time sliding-layer key-position isinstance check matches the caches make_cache() creates;
   model.py — `_run_loop_captured` added (flat loop, captures at visits + 48 final-normalized), same ops as
     `_run_loop`; `__call__` accepts capture_layer_ids / speculative_verify / skip_final_norm.
+
+## Session s003 (2026-11-27) — last-row lm_head + decode kernels
+- Engine `_last_row_logits(model, tokens, cache)`: full forward via `model.model.language_model`,
+  then last-row-only lm_head + softcap (bit-identical logits for the last row; saves ~46ms prefill
+  TTFT). Used by run_generate and run_choice_logprobs; run_logprobs keeps the full forward
+  (needs all positions); dspark path untouched.
+- Vendored heads kernel (engine/vendor/mlx_lm/models/inkling2/layers.py
+  `_heads_kernel_prepare`, gated B=1, 1<=L<=8, bf16, dim=128): fuses q/k/v l2-clip + V RMSNorm + R
+  clip via mlx_vlm's prepare_attention_heads kernel (bit-identical on q/k/v/r). 23.15 -> 22.44 ms/tok,
+  128/128 identical.
+- Vendored fused short-conv kernel (kernels.py `short_conv`, gated B=1, 1<=L<=8, K=4, bf16, C%128==0):
+  one Metal kernel per ShortConvolution replaces ~7 vanilla ops (window build, conv1d, residual add,
+  sqrt norm). Bit-identical out/window vs the vanilla path (max diff 0.0 on the unit test; eval
+  bench_flat 128/128 identical). NOT a measurable win either way (~0.2 ms) — kept (slightly simpler graph).
+- Mask simplification for the flat path (layers.py): when the cache has the `_flat_kv` marker
+  (both flat shims set it), `visible = distance >= 0` only — sliding windows contain exactly the last
+  `window` keys so distance is already in range; global buffers mask padding slots via distance >= 0
+  alone. Vanilla path unchanged. bench_flat: IDENTICAL 128/128, 22.0 ms/tok.
+- Mask/bias hoist was skipped: profiling shows sliding mask ops are not the bottleneck.
+- Profiling (ablations, flat path): baseline 21.95 ms/tok; no_attn 11.43 (attention ~10.5 ms);
+  no_sdpa 15.0 (SDPA ~7 ms, the dominant decode cost); no_mlp 16.0 (MLP ~6 ms); no_conv 21.2 (~0.7 ms).
+- Stats: 48 layer visits (40 sliding + 8 global), ~40 ops/visit. Attention and MoE are the real cost;
+  fused kernels are marginal. Decode cannot be sped up much further without deeper restructuring.
+- Measured end-to-end (dev/speed_probe.py, default env, flat path): TTFT 930.4 ms (baseline
+  1041.6), TPS 45.34 (baseline 42.71), prefix 57/128, runs_identical=true. bench_flat: flat 22.0 ms/tok
+  (45.4 TPS) vs vanilla 26.1 (38.3 TPS), 1.185x; 128/128 identical.
+- Engine run_logprobs bug found and fixed this session: it was switched to the last-row helper, which
+  broke multi-position logprobs; restored the full forward for that op.
+- Confirmed fixed: logprobs/choice_logprobs/generate all work via dev/client.py (choice_logprobs
+  lp values plausible; logprobs per-position works).

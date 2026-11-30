@@ -13,6 +13,20 @@ os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 import mlx.core as mx
 
 
+
+def _last_row_logits(model, tokens, cache):
+    """Forward pass + softcap over the last row only (bit-identical logits for the last row)."""
+    h = model.model.language_model(tokens, cache=cache)
+    h_last = h[:, -1:, :]
+    logits = model.lm_head(h_last)
+    if model.sharding_group is not None:
+        logits = logits  # single-rank: no-op
+    text = model.args.text
+    softcap = text.final_logit_softcapping
+    logits = logits.astype(mx.float32)
+    logits = mx.tanh(logits / softcap) * softcap
+    return logits[..., : text.unpadded_vocab_size]
+
 def main():
     args = sys.argv[1:]
     model_path = None
@@ -127,7 +141,7 @@ def main():
             out = model(tokens, cache=cache)
             logits = out.logits
         else:
-            logits = model(tokens, cache=cache)
+            logits = _last_row_logits(model, tokens, cache)
         mx.eval(logits)
         next_token = mx.argmax(logits[0, -1]).item()
         emitted = 0
@@ -171,7 +185,7 @@ def main():
             out = model(tokens, cache=cache)
             logits = out.logits
         else:
-            logits = model(tokens, cache=cache)
+            logits = _last_row_logits(model, tokens, cache)
         mx.eval(logits)
         lp = logits[0, -1].astype(mx.float32)
         lse = mx.logsumexp(lp)

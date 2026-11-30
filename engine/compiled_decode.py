@@ -159,6 +159,7 @@ def build_compiled_step(model, capacity, window):
                 shim.values = values
                 shim.offset = off
                 shim._idx = idx_flat[sliding_ids[i]]
+                shim._flat_kv = True
             else:
                 shim = FlatGlobalCache.__new__(FlatGlobalCache)
                 shim.capacity = win
@@ -168,6 +169,7 @@ def build_compiled_step(model, capacity, window):
                 shim.values = values
                 shim.offset = off
                 shim._flat_layout = True
+                shim._flat_kv = True
             conv = FlatConvCache([conv_flat[4 * i + j] for j in range(4)])
             caches.append(CacheList(shim, conv))
 

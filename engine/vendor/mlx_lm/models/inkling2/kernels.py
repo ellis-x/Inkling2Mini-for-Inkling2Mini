@@ -320,3 +320,76 @@ def relative_attention(
         output_shapes=[(B, L, Hq, D)],
         output_dtypes=[q.dtype],
     )[0]
+
+
+from functools import lru_cache
+import math as _math
+
+
+@lru_cache(maxsize=None)
+def _short_conv_kernel_src(write_window):
+    source = r"""
+        uint i = thread_position_in_grid.x;
+        int B = x_shape[0], L = x_shape[1], C = x_shape[2];
+        if (i >= B * L * C) return;
+        int c = i % C, t = (i / C) % L, b = i / (C * L);
+        float value = 0;
+        for (int j = 0; j < W; ++j) {
+            int p = t + j - W + 1;
+            float xv = p < 0
+                ? float(state[b * state_strides[0] + (p + W - 1) * state_strides[1] + c * state_strides[2]])
+                : float(x[b * x_strides[0] + p * x_strides[1] + c * x_strides[2]]);
+            float w = float(weight[c * weight_strides[0] + j * weight_strides[1]]);
+            value = value + xv * w;
+        }
+        float input = float(x[b * x_strides[0] + t * x_strides[1] + c * x_strides[2]]);
+        // Match the BF16 convolution output before the FP32 residual add.
+        float conv_out = float(T(value));
+        out[i] = OT((conv_out + input) / divisor);
+        if (WRITE_WINDOW) {
+            int base = b * (W - 1 + L) * C + c;
+            window[base + (W - 1 + t) * C] = OT(input);
+            if (t == 0) {
+                for (int j = 0; j < W - 1; ++j) {
+                    window[base + j * C] = OT(float(state[b * state_strides[0] + j * state_strides[1] + c * state_strides[2]]));
+                }
+            }
+        }
+    """
+    outputs = ["out", "window"] if write_window else ["out"]
+    return mx.fast.metal_kernel(
+        name=f"fused_short_conv_{int(write_window)}",
+        input_names=["state", "weight", "x", "divisor"],
+        output_names=outputs,
+        ensure_row_contiguous=False,
+        compile_options={"math_mode": "safe"},
+        source=source,
+    )
+
+
+def short_conv(state, weight, x, write_window=True):
+    """Fused short convolution: conv over [state, x] + residual + 1/sqrt(K+1).
+
+    Returns (out, window) or just out when write_window=False. Numerically
+    identical to the mlx_lm ShortConvolution path (bf16 conv output, then
+    fp32 residual add and scale).
+    """
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    K = weight.shape[1]
+    divisor = mx.array(_math.sqrt(K + 1), mx.float32)
+    shapes, dtypes = [x.shape], [x.dtype]
+    outputs = _short_conv_kernel_src(write_window)(
+        inputs=[state, weight, x, divisor],
+        template=[
+            ("T", x.dtype),
+            ("OT", x.dtype),
+            ("W", K),
+            ("WRITE_WINDOW", write_window),
+        ],
+        grid=(x.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=shapes + ([(x.shape[0], K - 1 + x.shape[1], x.shape[2])] if write_window else []),
+        output_dtypes=dtypes + ([x.dtype] if write_window else []),
+    )
+    return outputs

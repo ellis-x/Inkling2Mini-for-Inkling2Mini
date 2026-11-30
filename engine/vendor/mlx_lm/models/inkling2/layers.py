@@ -44,6 +44,47 @@ def _use_kernels() -> bool:
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
+
+
+def _heads_kernel_prepare(query_states, key_states, value_states, relative_states,
+                          q_scale, r_scale, threshold, rel_threshold, eps):
+    """Fused q/k/v/r clip via the Metal kernel (bit-identical to the mlx_lm ops).
+
+    Returns None off Metal/unsupported cases so callers fall back.
+    """
+    if not _use_kernels():
+        return None
+    B, L, heads, dim = query_states.shape
+    kv_heads = key_states.shape[2]
+    r = relative_states
+    if (
+        B != 1
+        or not (1 <= L <= 8)
+        or dim != 128
+        or key_states.shape != (B, L, kv_heads, dim)
+        or value_states.shape != key_states.shape
+        or r.shape != (B, L, heads, 16)
+        or q_scale.shape != (heads, dim)
+        or r_scale.shape != (heads, 16)
+        or query_states.dtype != mx.bfloat16
+        or key_states.dtype != mx.bfloat16
+        or value_states.dtype != mx.bfloat16
+        or r.dtype != mx.bfloat16
+        or q_scale.dtype != mx.bfloat16
+        or r_scale.dtype != mx.bfloat16
+    ):
+        return None
+    try:
+        from mlx_vlm.models.inkling2.kernels import prepare_attention_heads
+
+        return prepare_attention_heads(
+            query_states, key_states, value_states, r,
+            q_scale, r_scale, threshold, rel_threshold, eps,
+        )
+    except Exception:
+        return None
+
+
 def unweighted_rms_norm(x: mx.array, eps: float = 1e-6) -> mx.array:
     return mx.fast.rms_norm(x, None, eps)
 
@@ -132,6 +173,25 @@ class ShortConvolution(nn.Module):
         conv_mask: mx.array | None,
     ) -> tuple[mx.array, mx.array]:
         K = self.kernel_size
+        B, L, C = hidden_states.shape
+        if (
+            conv_mask is None
+            and conv_state is not None
+            and hidden_states.dtype == mx.bfloat16
+            and K == 4
+            and B == 1
+            and 1 <= L <= 8
+            and C % 128 == 0
+        ):
+            try:
+                from mlx_lm.models.inkling2.kernels import short_conv
+
+                fused = short_conv(conv_state, self.conv1d.weight, hidden_states)
+                if fused is not None:
+                    out, window = fused
+                    return out, window
+            except Exception:
+                pass
         residual = hidden_states.astype(mx.float32)
         window = _conv_input(hidden_states, conv_state, conv_mask, K)
         # As the reference, the conv runs in the weight dtype.
@@ -287,12 +347,20 @@ class Attention(nn.Module):
         key_states = key_states.reshape(B, L, self.num_key_value_heads, -1)
         value_states = value_states.reshape(B, L, self.num_key_value_heads, -1)
         relative_states = relative_states.reshape(B, L, self.num_heads, -1)
-        query_states = self.q_l2_clip(query_states)
-        key_states = self.k_l2_clip(key_states)
-        value_states = unweighted_rms_norm(
-            value_states.astype(mx.float32), self.eps
-        ).astype(value_states.dtype)
-        relative_states = self.rel_l2_clip(relative_states)
+        prepared = _heads_kernel_prepare(
+            query_states, key_states, value_states, relative_states,
+            self.q_l2_clip.scale, self.rel_l2_clip.scale,
+            self.q_l2_clip.threshold, self.rel_l2_clip.threshold, self.eps,
+        )
+        if prepared is not None:
+            query_states, key_states, value_states, relative_states = prepared
+        else:
+            query_states = self.q_l2_clip(query_states)
+            key_states = self.k_l2_clip(key_states)
+            value_states = unweighted_rms_norm(
+                value_states.astype(mx.float32), self.eps
+            ).astype(value_states.dtype)
+            relative_states = self.rel_l2_clip(relative_states)
         if tau is not None:
             query_states = (query_states.astype(mx.float32) * tau).astype(
                 query_states.dtype
@@ -341,9 +409,15 @@ class Attention(nn.Module):
             R = position_bias.shape[-1]
             bias = mx.take(position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1)
             bias = mx.where(distance < R, bias, mx.zeros_like(bias))
-            visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
-            if self.sliding_window:
-                visible = visible & (distance < self.sliding_window)
+            if getattr(cache, "_flat_kv", False):
+                # Flat preallocated buffers: sliding windows contain exactly
+                # the last `window` keys, so distance is already in range;
+                # global buffers mask padding slots by distance >= 0 alone.
+                visible = distance >= 0
+            else:
+                visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
+                if self.sliding_window:
+                    visible = visible & (distance < self.sliding_window)
             mask = mx.where(visible, bias, -mx.inf).astype(query.dtype)
             attn_output = mx.fast.scaled_dot_product_attention(
                 query,
