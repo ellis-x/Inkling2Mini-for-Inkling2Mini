@@ -491,7 +491,7 @@ def short_conv(x, state, weight, *, kernel_size=4, sqrt_k_plus_1=None):
             scalar(sqrtK),
         ],
         grid=(C, L, B),
-        threadgroup=(1, 1, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(B, L, C)],
         output_dtypes=[mx.bfloat16],
     )[0]

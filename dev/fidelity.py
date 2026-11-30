@@ -27,7 +27,10 @@ rows = jl(ROOT / "dev/speed_prompts.jsonl")
 e = Engine()
 for i, p in enumerate(rows):
     start, toks, ts = e.generate(p["tokens"], 128)
-    ref = p["ref_output"]
+    ref = p.get("ref_output")
+    if ref is None:
+        print(json.dumps({"prompt": i, "note": "no reference output in dev prompt file; skipped"}), flush=True)
+        continue
     r = rouge_l(ref, toks)
     print(json.dumps({"prompt": i, "ref_len": len(ref), "out_len": len(toks), "rouge_l": round(r, 4)}), flush=True)
 e.close()

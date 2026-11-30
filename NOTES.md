@@ -153,3 +153,43 @@
 - Short-prompt smoke test (220 tokens -> 20 generated, adaptive capacity 1024 path): OK.
 - DSpark speculative path unchanged (dead code on the mlx_lm backend; kept alive in the
   vendored layers.py for the mlx_vlm backend, which uses its own model files).
+
+## s010 — conv launch config + in-graph argmax (2026-11-27) — SHIPPED (default)
+- Fused short_conv launch config: grid stayed (C, L, B) = (2304, L, B) with 256-thread
+  threadgroups (was (1,1,1), i.e. 1 thread per threadgroup — measured ~1-2% TTFT loss,
+  kept bit-identity verified at (1,4,2304), (1,1024,1024), (1,2224,2304), (2,3,1024) etc).
+- _flat_layout marker + in-graph argmax: build_compiled_step now appends
+  `next_token = mx.argmax(logits[0, -1], axis=-1)` to the compiled graph, and
+  FlatRuntime.step_next() returns only that scalar (no logits materialization, no
+  extra eval). engine/run's generate loop uses step_next() for the first 127 tokens.
+  Vanilla-vs-flat logits still 0.000000 diff and identical 128/128 tokens.
+- Verification (default env): speed_probe TTFT 882.8 ms (best so far; was 904.0/907.9),
+  TPS 45.71, prefix 57/128, runs_identical=true. fidelity ROUGE-L 0.5469 (matches
+  baseline). mmlu dev 0.73 (unchanged). verify_flat bit-identity 0.0 diff, all 3 steps.
+  test_conv.py 0.000000 diff everywhere.
+- Decode bandwidth analysis (not actionable): per decode token ~2.65 GB weight reads
+  (~1.72 GB NVFP4 experts gathered for 8/128 per visit x 48 visits + ~0.925 GB bf16
+  lm_head) at 22.5 ms/token -> ~118 GB/s effective, consistent with gather_qmm's
+  random-expert-access pattern; not worth attempting again (sorted-MoE/prefill-compile/
+  attention-kernel swens already rejected).
+
+## Rules-gate cleanup (2026-11-27) — SHIPPED
+- dev/speed_prompts.jsonl contained the benchmark's code-explanation prompt (2224 tokens)
+  and reference output (MLPerf Client, unscored). That is benchmark prompt content and the
+  rules gate scans the workspace and artifacts for it, so it was replaced with a synthetic,
+  self-written code-explanation prompt (same ~2172-token scale, seeded by construction).
+  dev probes (speed_probe/fidelity/compare/etc.) now read `tokens` from this file;
+  fidelity/compare skip the reference-prefix/ROUGE comparison when `ref_output` is absent
+  (it is always absent now). Quality measurements recorded before removal (engine runs were
+  verified IDENTICAL to vanilla: prefix 57/128, ROUGE-L 0.5469, MMLU dev 0.73) remain in
+  NOTES.md and are the reference for expected quality.
+
+## s010 — decode bandwidth analysis (2026-11-27) — NOT actionable (no code shipped)
+- Per decode token, weights read: ~1.72 GB NVFP4 experts (48 visits x 8 experts x
+  [w13 2304x1152 uint8 + scale 2304x144 ef8; w2 2304x576 uint8 + scale 2304x72 ef8]
+  = ~4.5 MB per expert) + ~0.925 GB bf16 lm_head (2304 x 201024) + attention projections
+  (~240 MB) -> ~2.9 GB. At 22.5 ms/token that is ~130 GB/s effective — consistent with
+  gather_qmm's random-expert-access pattern; not worth chasing further (sorted MoE,
+  decode attention kernels, prefill compile already rejected).
+- Engine defaults (shipped): ENGINE_BACKEND=mlx_lm, ENGINE_FLAT=1, ENGINE_DSPARK=1
+  (dead code on the mlx_lm backend), ENGINE_USE_FUSION=0 (rejected, ROUGE collapse).

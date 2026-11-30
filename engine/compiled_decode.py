@@ -207,6 +207,7 @@ def build_compiled_step(model, capacity, window):
         logits = logits.astype(mx.float32)
         logits = mx.tanh(logits / softcap) * softcap
         logits = logits[..., :unpadded]
+        next_token = mx.argmax(logits[0, -1], axis=-1)
 
         new_kv = []
         new_conv = []
@@ -222,7 +223,7 @@ def build_compiled_step(model, capacity, window):
                 new_idx.append(kv._idx)
             for s in conv.cache:
                 new_conv.append(s)
-        return logits, new_kv, new_conv, new_off, new_idx
+        return logits, next_token, new_kv, new_conv, new_off, new_idx
 
     compiled = mx.compile(step_fn)
     meta = {
@@ -335,7 +336,7 @@ class FlatRuntime:
 
     def step(self, token_idx):
         """Run one decode step. token_idx: (1,) int32. Returns (logits, new temps)."""
-        logits, kv_new, conv_new, off_new, idx_new = self.compiled(
+        logits, next_token, kv_new, conv_new, off_new, idx_new = self.compiled(
             token_idx, self.kv_flat, self.conv_flat, self.off_flat, self.idx_flat
         )
         self.kv_flat = kv_new
@@ -344,6 +345,17 @@ class FlatRuntime:
         self.idx_flat = idx_new
         mx.eval(logits)
         return logits
+
+    def step_next(self, token_idx):
+        """Run one step and return the next token id, without materializing logits."""
+        logits, next_token, kv_new, conv_new, off_new, idx_new = self.compiled(
+            token_idx, self.kv_flat, self.conv_flat, self.off_flat, self.idx_flat
+        )
+        self.kv_flat = kv_new
+        self.conv_flat = conv_new
+        self.off_flat = off_new
+        self.idx_flat = idx_new
+        return int(next_token.item())
 
     def can_handle(self, max_new_tokens):
         return self.offset_now() + max_new_tokens <= self.capacity
@@ -400,5 +412,6 @@ def warm_compile(model, capacity=4096, window=1024):
             conv_flat.append(mx.zeros((1, 3, slot_dim), dtype=mx.bfloat16))
     compiled, _, _ = _get_compiled(model, capacity, window)
     token = mx.array([0], dtype=mx.int32)
-    logits, *_ = compiled(token, kv_flat, conv_flat, off_flat, idx_flat)
+    logits, next_token, *_ = compiled(token, kv_flat, conv_flat, off_flat, idx_flat)
     mx.eval(logits)
+    mx.eval(next_token)
