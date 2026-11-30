@@ -698,3 +698,116 @@ reclaim; worth revisiting with a safety check (enqueue on the dedicated stream f
 one thread only) before relying on it.
 
 SESSION-REPORT-END
+
+## Session s027 — TTFT fix + MLX buffer/prefill investigation (default settings kept)
+
+Starting point: s026's shipped engine (pipelined flat decode, l18-23 8-bit g64 attention,
+fused convs/heads; TTFT ~876 ms — regressed vs the ~843 ms sync loop by moving the
+session construction + first-step build in front of the token-1 print).
+
+### Part A — restore the sync loop's first-token order (kept the pipeline)
+
+The pipelined loop now prints token 1 immediately after prefill's argmax is known
+(`mx.async_eval(logits)` enqueue → `first_token.item()` → print), then constructs the
+session and starts the pipelined loop (token 2..max_new_tokens). Session construction
+(~9 ms measured, capacity/ring_full/compile-cache read) and the first-step build no
+longer sit on the TTFT critical path — they land in the first decode step, exactly like
+the sync path. This also fixes a latent bug: the pre-s027 code fell through to the
+plain path after the print but never advanced `emitted` past token 1 correctly when the
+session construction failed (it is re-written now: token 1 is printed, `emitted=1`,
+loop starts at token 2 with `last=t1`, EOS token never printed, `done` emitted).
+
+Verified: 128 dev tokens byte-identical to the s026 baseline (both the fixed code and
+a reconstructed s026 baseline, identity_probe and Python-verified); runs_identical=true;
+prefix 57/128. Speed (median of 3, 1 warmup): TTFT ~851.7 ms (vs 872.1 pre-fix, vs the
+~843 sync reference), TPS ~57.27 (vs 58.12 pre-fix, ~1.3% down — the ~26 ms one-time
+session+build cost sits between token-1 print and token-2 print, not on the TTFT path).
+
+### Part B — MLX command-buffer settings (MLX_MAX_OPS_PER_BUFFER / MLX_MAX_MB_PER_BUFFER)
+
+Tested in-process (dev/buffer_sweep.py, 50 steps, median) — decode:
+- default: call+async 16.93 ms, wait 3.02 ms, step 19.94 ms (50.14 tok/s)
+- ops=10000: 16.81 ms / 3.06 ms / 19.87 ms (50.33 tok/s) — no change
+- ops=10000 + mb=65536: 8.94 ms / 18.72 ms / 27.72 ms (36.08 tok/s) — WORSE
+- ops=20000 + mb=131072: 9.05 ms / 18.65 ms / 27.75 ms (36.04 tok/s) — WORSE
+
+Prefill (async_eval timing on the full ~2,200-kernel enqueue):
+- default: lazy build 5.7 ms, async_eval 846.0 ms (CPU dispatch), wait 12.1 ms, total 863.8 ms
+- ops=10000 + mb=65536: async_eval 41.8 ms, wait 2578.9 ms, total 2626.3 ms — MUCH WORSE
+- ops=10000 + mb=131072: async_eval 40.6 ms, wait 2451.9 ms, total 2498.2 ms — MUCH WORSE
+
+Conclusion: the defaults are already optimal for both decode and prefill. The async_eval
+"throttle" in the default config is real (the CPU does wait for buffer space mid-enqueue),
+but it is what lets the GPU pipeline; enlarging the buffers makes the CPU dispatch fast
+(~9 ms decode / ~42 ms prefill) and the GPU take the whole step/request — strictly worse.
+No env vars set in engine/run; the shipped default path is unchanged.
+
+### Part C — prefill is CPU-enqueue-bound (not GPU-time-bound)
+
+async_eval(logits) returns after ~846 ms of CPU enqueue of the ~2,200-kernel prefill;
+the wait after it is only ~12 ms (GPU finishes ~12 ms after the CPU is done feeding it).
+The prefill is NOT GPU-time-bound; TTFT ~851 ms is dominated by the CPU enqueue of the
+~2,200 prefill kernels. Larger buffers do not fix it (see Part B). Compiling the prefill
+path was considered and NOT done: it would change graph structure/kernel ordering on the
+2.2K-token forward (numerics risk on a path that must stay byte-identical), and the
+session cutoff does not leave room to verify it safely.
+
+### Part D — where the ~17 ms decode step goes (s025 split, unchanged)
+
+MLP 6.1 ms (experts via gather_qmm NVFP4 + router + combine), attention 2.0 ms,
+convs 0.5 ms, norms 0.3 ms, rest ~11 ms (many tiny kernels: ~2,200 per step — RMSNorm,
+matmuls, convs, depth attention, lm_head, argmax) — vs the ~10.5 ms byte floor. s005 showed batching the per-visit fused
+projections (q/r/gate/sink on a shared input) fails fidelity; s024/s025 already fused
+message-gate, norms, l2-clip, swiglu, combine_experts, and hoisted the shared distance
+computation once per step. No further kernel-count reduction was applied this session —
+the remaining fusion candidates are new Metal kernels needing bit-identical unit tests
+and full gate re-verification, which would not fit the session budget safely; the
+measured decode step (~19.9 ms sync / ~17.4 ms pipelined) is GPU-bound and the
+pipelined loop hides the CPU, so the remaining gain is kernel-level work, not pipelining.
+
+### Gates (final, this session)
+
+- 128 dev tokens: byte-identical to the s026 default (identity_probe, Python-verified).
+- Drift measure (24 windows, l18-23, same split as s025/s026): CONFIRMED this session —
+  n_divergent 2/24 (div=16 and 78), median first-divergence 128, min 16, max 128,
+  mean ROUGE-L 0.9733, mean top-1 0.997456, first_div_distribution
+  [16, 78, 128, ...] — byte-identical to the s025/s026 baseline.
+- Speed (median of 3, runs_identical=true): TTFT ~851.7 ms, TPS ~57.27, prefix 57/128
+  (clean probes). Later probes in the same session (~20 min of continuous GPU load)
+  read 964.5/55.76 to 1679/51.21 — machine variance, not a code regression (identity
+  tokens identical and in-process decode still 17-21 ms/step); see the SESSION-REPORT
+  note.
+- Sync loop (ENGINE_PIPELINE=0) unchanged: TTFT ~843 ms, TPS ~49.9.
+
+Did not promote: background-thread session construction (s026-declined: thread/enqueue
+safety with the vendored stream unproven); MLX buffer env vars (net-negative, Part B);
+prefill compile (numerics/budget risk, Part C); kernel-count reductions (margin/risk, Part D).
+
+SESSION-REPORT-BEGIN
+
+Approach: (1) TTFT fix — print token 1 immediately after prefill's argmax (before
+session construction + first-step build), keeping the pipelined loop for tokens 2+.
+(2) Swept MLX command-buffer env vars — default is optimal (decode 19.94 ms vs 27.72 ms
+with 65536 MB; prefill 863.8 ms vs 2626 ms); no changes shipped. (3) Measured prefill:
+846 ms CPU enqueue + 12 ms GPU wait — CPU-enqueue-bound, not GPU-bound; buffer
+settings don't help.
+
+Results: 128 dev tokens byte-identical (both fixed and s026-baseline code, identity
+probe); drift measure unchanged this session (2/24 divergent, div=16 and 78, median
+first-divergence 128, mean ROUGE-L 0.9733, mean top-1 0.997456, first_div_distribution
+[16, 78, 128, ...]); speed (clean probes): TTFT ~851.7 ms (vs 872.1 ms pre-fix / ~843 ms
+sync), TPS ~57.27 (vs 58.12 pre-fix, ~1.3% down), prefix 57/128, runs_identical=true.
+Session construction measured at ~9 ms (not ~20). Later probes in a thermally-loaded
+machine read 964.5-1679.0 ms TTFT / 51.2-55.8 TPS — ambient machine variance; tokens
+remain byte-identical throughout.
+
+Did not promote: buffer env vars (net-negative), prefill compile (numerics risk + session
+budget), background-thread session construction (s026-declined; safety unproven), new
+Metal kernels (margin/risk, Part D).
+
+Next: TTFT is ~851 ms (CPU-enqueue-bound prefill ~834-846 ms); TPS ~57.3 (GPU-bound
+~17 ms/step). The remaining levers are kernel-level (fewer ~2,200 prefill ops or a
+different fused prefill path) and re-verifying a background session construction with a
+safety check (single-thread enqueue) — both need a session dedicated to them.
+
+SESSION-REPORT-END

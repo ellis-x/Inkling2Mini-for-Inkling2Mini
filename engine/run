@@ -155,35 +155,52 @@ def main():
             #    previous token is read, so the CPU build overlaps the GPU
             #    execution of the current step.
             with mx.stream(_gen_stream):
-                # Enqueue the prefill immediately.
+                # Enqueue the prefill immediately: it is lazy, so without
+                # this enqueue the GPU would not start until the first .item().
                 mx.async_eval(logits)
                 # argmax comes out as uint32; the compiled graph is typed
                 # against int32, so cast the lazy token (exact for our vocab).
                 first_token = mx.argmax(logits[0, -1]).astype(mx.int32)
+                # Print token 1 as soon as the argmax is known (the prefill's
+                # true latency floor): session construction and the first
+                # step build are NOT on the TTFT critical path. Restores the
+                # sync loop's first-token order while keeping the piplelined
+                # loop for the tokens after it.
+                t1 = int(first_token.item())
+                if t1 == eos:
+                    print(json.dumps({"done": True}), flush=True)
+                    return
+                print('{"t": ' + str(t1) + '}', flush=True)
+                # Construct the session now (after the token print, hidden
+                # in the first decode step rather than in the TTFT path).
                 session = None
-                try:
-                    from faststep import FlatSession, _default_capacity
-                    capacity = _default_capacity(len(prompt), max_new_tokens)
-                    if capacity is None:
-                        raise RuntimeError("prompt too long for flat decode")
-                    session = FlatSession(model, cache, capacity=capacity, window=1024)
-                    if not session.can_handle(max_new_tokens - 1):
-                        print("flat path: prompt+max_new exceeds capacity; plain fallback",
-                              file=sys.stderr, flush=True)
+                if max_new_tokens > 1:
+                    try:
+                        from faststep import FlatSession, _default_capacity
+                        capacity = _default_capacity(len(prompt), max_new_tokens)
+                        if capacity is None:
+                            raise RuntimeError("prompt too long for flat decode")
+                        session = FlatSession(model, cache, capacity=capacity, window=1024)
+                        if not session.can_handle(max_new_tokens - 1):
+                            print("flat path: prompt+max_new exceeds capacity; plain fallback",
+                                  file=sys.stderr, flush=True)
+                            session = None
+                    except Exception as exc:
+                        print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
                         session = None
-                except Exception as exc:
-                    print(f"flat path unavailable (fallback to plain): {exc}", file=sys.stderr, flush=True)
-                    session = None
                 if session is not None:
-                    printed = 0
-                    tok = first_token
+                    # Pipelined loop over the remaining tokens (2..max_new_tokens).
+                    # Invariant: tok is the lazy device array for the next token
+                    # to print (token 2 on entry). Build the next-next step
+                    # before reading the current token, so the CPU build
+                    # overlaps the GPU execution of the current step.
+                    printed = 1
+                    tok = session.step_next_lazy(first_token.reshape(1))
                     while printed < max_new_tokens:
                         if printed < max_new_tokens - 1:
                             next_token = session.step_next_lazy(tok.reshape(1))
                         else:
                             next_token = None
-                        # wait for the current token; the step built above is
-                        # already enqueued, so the GPU never drains mid-loop
                         t = int(tok.item())
                         if t == eos:
                             break
@@ -192,22 +209,19 @@ def main():
                         tok = next_token
                     print(json.dumps({"done": True}), flush=True)
                     return
-                # fall through to the plain path below (the prefill was
-                # already enqueued, so this only waits for it here).
-                next_token_int = int(first_token.item())
-                emitted = 0
+                # fall through to the plain path (token 1 already printed).
+                emitted = 1
+                last = t1
                 while emitted < max_new_tokens:
-                    if next_token_int == eos:
-                        break
-                    print('{"t": ' + str(next_token_int) + '}', flush=True)
-                    emitted += 1
-                    if emitted >= max_new_tokens:
-                        break
-                    cur = mx.array([next_token_int], dtype=mx.int32)[None]
+                    cur = mx.array([last], dtype=mx.int32)[None]
                     logits = last_row_logits(cur, cache)
                     mx.eval(logits)
-                    nxt_token = int(mx.argmax(logits[0, -1]).item())
-                    next_token_int = nxt_token
+                    nxt = int(mx.argmax(logits[0, -1]).item())
+                    if nxt == eos:
+                        break
+                    print('{"t": ' + str(nxt) + '}', flush=True)
+                    emitted += 1
+                    last = nxt
                 print(json.dumps({"done": True}), flush=True)
                 return
         if _flat_ok:
