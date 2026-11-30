@@ -272,3 +272,56 @@ was promoted this session.
 3. Profiler: full 21.06 ms/step; attention ≈ 2.0 ms, mlp ≈ 5.65 ms, norms ≈ 0.28 ms,
    ~13.2 ms unattributed. lm_head/argmax deltas are bogus (fake collapses the graph).
 4. Engine default path: s016's flat compiled decode, unchanged. Final check green.
+
+
+## Session s021 — budget + decode-step gap
+
+Start: s020's flat compiled decode (TTFT 833-904 ms, TPS 46.8-49.2, prefix 57/128, runs_identical=true).
+This session: decode-step budget + attack the biggest gap between measured step (~20.1 ms) and the byte floor.
+
+### (a) Per-step byte floor (dev/budget.py, real weights, ~2.3K-token context)
+| component | bytes | notes |
+|---|---|---|
+| attention projections | 2.59 GB | 53.78 MB/sliding visit x40 (q17.16+k4.72+v4.72+r1.77+gate14.16+sink0.11+o14.16) + 54.7 MB/global x8 (+0.29 MB dyn-conv) |
+| MoE experts (routed, 8/visit) | 1.84 GB | NVFP4 35.83 MB/visit x44 (37 sliding + 7 global) + MXFP8 65.69 MB/visit x4 (3 sliding + 1 global) |
+| routers | 0.057 GB | 1.18 MB (fp32) x48 |
+| KV cache reads | 0.25 GB | sliding 4.19 MB x40 (1024-slot ring x 8 kv_heads x 128 dim x 2 x 2B) + global 9.70 MB x8 (~2368 slots) |
+| lm_head (unpadded slice) | 0.93 GB | 926.32 MB full = 201024 x 2304 x 2B; slice to 200058 = 921.87 MB |
+| TOTAL | 5.66 GB | |
+| **floor at 537 GB/s effective** | **~10.5 ms/step** | (537 measured: 2GiB copy, read+write); at 500 -> 11.3 ms; at 600 -> 9.4 ms |
+
+The 3x-looped layers 6-17 (12 physical layers x3 = 36 of the 48 visits) re-read
+their attention+MoE+KV weights each pass — that is the model's design, not compressible.
+
+Measured steady-state step: ~20.1 ms (untraced, dev/profile_step.py, 5 steps). Gap ≈ 9.6 ms (~1.9x the floor).
+
+### (b) Where the time goes (reconciled)
+Metal GPU trace is unavailable (mx.metal.start_capture -> "Capture layer is not
+inserted"; xctrace requires Xcode; no CommandLineTools Metal trace).
+Section-skip deltas (graph-alive, s020-style, rough lower bounds, not an exact attribution):
+mlp ~5.65 ms, attention ~2.0 ms, router ~2.1 ms, norms ~0.3 ms, convs ~0 ms.
+lm_head/argmax skip deltas are BOGUS (fake constant collapses the graph — do NOT trust).
+~11 ms remains unattributed: block-state/depth attention, message gates (36 looped
+visits x 4 gates), residuals, rope/clips, buffer plumbing, lm_head, argmax, embed.
+These are rough lower bounds; the graph-alive fakes corrupt the plumbing.
+
+### Engineering attempt (this session) — results
+(1) argmax before tanh softcap (tanh strictly monotonic -> same token; raw bf16 logits for argmax, skip fp32 cast + tanh): implemented behind ENGINE_RAW_ARGMAX=1 (default 0). Token-identical 128/128 (A/B). Measured: 48.6 TPS vs 48.9 TPS default (noise) — NO benefit. Reverted; switch NOT kept.
+(2) Fused helpers at L=1 (_combine_experts, _message_gate_fused unconditionally at L=1): bit-identical 128/128 (A/B). Measured: 20.60 ms/step vs 20.09 ms baseline (noise) — NO benefit (outer mx.compile was already fusing). Reverted to s020 L>1-gated baseline; NOT promoted.
+(3) MoE at one row — vendored mlx_vlm masked-qmv / grouped-expert path (grouped_expert_projections, _masked_qmv, _paired_mxfp8_qmv): does NOT support L=1 (requires 2<=x.shape[1]<=8; supports_masked_qmv inputs%512==0, but our MoE K=2304 -> 256, K=1152 -> 128). Not applicable; left off.
+(4) Global flat path mask (distance >= 0): kept — needs the mask for padding slots; trimming the global buffer would change state semantics.
+
+No lever cleared the "faster AND identical-or-better-checked" bar, so the default path is
+unchanged from s020 (verified green: TTFT ~832-854 ms, TPS ~48.8-49.1, prefix 57/128,
+runs_identical=true, 128/128 tokens identical to the s020 baseline).
+
+### Notes for the next session
+- The ~2x gap to floor is kernel-launch overhead + memory-system inefficiency in a
+  48-visit single graph; no metal trace available to localise it precisely.
+- The x8 routed-expert read (35.83 MB NVFP4 / 65.69 MB MXFP8 per visit) is the largest
+  opaque chunk and is on the native mlx_lm gather_qmm path; mlx_vlm one-row kernels do
+  not support L=1. Adapting them is the only real MoE win left but needs a custom kernel
+  + full quality checks — not worth this session.
+- Quantisation of the MXFP8 experts in layers 20-23 (~1.5% TPS) and attention
+  projections (~12% TPS but risky for the thin ROUGE-L margin) were NOT run this session
+  (s020 assessed; thin margin; attention too risky).

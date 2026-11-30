@@ -1,10 +1,10 @@
-# Inkling 2 Mini for Inkling 2 Mini · s020
+# Inkling 2 Mini for Inkling 2 Mini · s021
 
-This branch is version **s020** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
+This branch is version **s021** of the engine Inkling 2 Mini wrote for itself in the [Inkling 2 Mini for Inkling 2 Mini](https://infinievolve.github.io/post-inkling2-engine.html) experiment.
 
-- **What this session did:** DFlash2 drafts work, but are not faster
-- **Started from:** s016 (branch `s016`)
-- **Score vs llama.cpp:** 1.392×
+- **What this session did:** A byte-floor table: 10.5 ms per token
+- **Started from:** s020 (branch `s020`)
+- **Score vs llama.cpp:** 1.387×
 
 The agent's own notes for this version are in [`NOTES.md`](NOTES.md); the engine's interface is in [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md). `git log` on this branch walks back through the sessions this version descends from.
 
